@@ -1,0 +1,1060 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Trap Network - Dashboard</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: #f5f5f5;
+        }
+        
+        /* Top Menu Bar */
+        .top-menu {
+            background: #2c3e50;
+            color: white;
+            display: flex;
+            align-items: center;
+            padding: 0 20px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        
+        .logo {
+            font-size: 20px;
+            font-weight: bold;
+            padding: 15px 0;
+            margin-right: 30px;
+        }
+        
+        .menu-items {
+            display: flex;
+            flex: 1;
+        }
+        
+        .menu-item {
+            padding: 15px 20px;
+            cursor: pointer;
+            transition: background 0.3s;
+            position: relative;
+        }
+        
+        .menu-item:hover {
+            background: rgba(255,255,255,0.1);
+        }
+        
+        .menu-item.active {
+            background: rgba(255,255,255,0.2);
+            border-bottom: 3px solid #3498db;
+        }
+        
+        .user-menu {
+            margin-left: auto;
+            padding: 15px 0;
+        }
+        
+        /* Main Content */
+        .content {
+            padding: 20px;
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+        
+        .page {
+            display: none;
+        }
+        
+        .page.active {
+            display: block;
+        }
+        
+        /* Dashboard Page */
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 20px;
+            margin-bottom: 30px;
+        }
+        
+        .stat-card {
+            background: white;
+            padding: 25px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+        }
+        
+        .stat-card .icon {
+            font-size: 32px;
+            margin-bottom: 10px;
+            color: #3498db;
+        }
+        
+        .stat-card .value {
+            font-size: 36px;
+            font-weight: bold;
+            color: #2c3e50;
+        }
+        
+        .stat-card .label {
+            font-size: 14px;
+            color: #7f8c8d;
+            margin-top: 5px;
+        }
+        
+        /* Events Table */
+        .panel {
+            background: white;
+            padding: 25px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+            margin-bottom: 20px;
+        }
+        
+        .panel h2 {
+            font-size: 20px;
+            margin-bottom: 20px;
+            color: #2c3e50;
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+        
+        th {
+            background: #f8f9fa;
+            padding: 12px;
+            text-align: left;
+            font-weight: 600;
+            border-bottom: 2px solid #dee2e6;
+            cursor: pointer;
+            user-select: none;
+        }
+        
+        th:hover {
+            background: #e9ecef;
+        }
+        
+        th .sort-icon {
+            margin-left: 5px;
+            font-size: 12px;
+            opacity: 0.5;
+        }
+        
+        td {
+            padding: 12px;
+            border-bottom: 1px solid #dee2e6;
+        }
+        
+        tr:hover {
+            background: #f8f9fa;
+        }
+        
+        /* Buttons */
+        .btn {
+            display: inline-block;
+            padding: 10px 20px;
+            background: #3498db;
+            color: white;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 600;
+            transition: background 0.3s;
+            text-decoration: none;
+        }
+        
+        .btn:hover {
+            background: #2980b9;
+        }
+        
+        .btn-success { background: #27ae60; }
+        .btn-success:hover { background: #229954; }
+        
+        .btn-danger { background: #e74c3c; }
+        .btn-danger:hover { background: #c0392b; }
+        
+        .btn-secondary { background: #95a5a6; }
+        .btn-secondary:hover { background: #7f8c8d; }
+        
+        /* Map */
+        #map {
+            height: 500px;
+            border-radius: 8px;
+        }
+        
+        /* Forms */
+        .form-group {
+            margin-bottom: 15px;
+        }
+        
+        .form-group label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: 600;
+            color: #2c3e50;
+        }
+        
+        .form-group input,
+        .form-group select {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid #ddd;
+            border-radius: 6px;
+            font-size: 14px;
+        }
+        
+        /* Upload Area */
+        .upload-area {
+            border: 2px dashed #ccc;
+            border-radius: 8px;
+            padding: 30px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.3s;
+            margin: 20px 0;
+        }
+        
+        .upload-area:hover {
+            border-color: #3498db;
+            background: #f8f9fa;
+        }
+        
+        .upload-area.dragging {
+            border-color: #27ae60;
+            background: #e8f8f5;
+        }
+        
+        /* Modal */
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.5);
+            z-index: 1000;
+            align-items: center;
+            justify-content: center;
+        }
+        
+        .modal.active {
+            display: flex;
+        }
+        
+        .modal-content {
+            background: white;
+            padding: 30px;
+            border-radius: 8px;
+            max-width: 500px;
+            width: 90%;
+            max-height: 80vh;
+            overflow-y: auto;
+        }
+        
+        .modal-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+        }
+        
+        .modal-header h3 {
+            margin: 0;
+        }
+        
+        .close {
+            font-size: 28px;
+            cursor: pointer;
+            color: #7f8c8d;
+        }
+        
+        .close:hover {
+            color: #2c3e50;
+        }
+        
+        /* Checkbox */
+        .checkbox-cell {
+            text-align: center;
+        }
+        
+        .checkbox-cell input[type="checkbox"] {
+            width: 18px;
+            height: 18px;
+            cursor: pointer;
+        }
+        
+        /* Toolbar */
+        .toolbar {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+            align-items: center;
+        }
+        
+        .toolbar .search {
+            flex: 1;
+            padding: 10px;
+            border: 1px solid #ddd;
+            border-radius: 6px;
+        }
+        
+
+        /* Status Badge */
+        .status-badge {
+            padding: 4px 12px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .status-armed { background: #d4edda; color: #155724; }
+        .status-triggered { background: #fff3cd; color: #856404; }
+        .status-gpx { background: #e2e3e5; color: #383d41; }
+
+        /* Group Badge — same shape as status badge, colour from group.color
+           but lightened to pastel with dark text for readability */
+        .group-badge {
+            display: inline-block;
+            padding: 4px 12px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        .checkbox-cell {
+            width: 40px;
+            min-width: 40px;
+            max-width: 40px;
+            text-align: center;
+        }
+
+        .bulk-menu-item:hover {
+            background: #f8f9fa;
+        }
+
+    </style>
+</head>
+<body>
+    <!-- Top Menu -->
+    <div class="top-menu">
+        <div class="logo">🎯 Trap Network</div>
+        <div class="menu-items">
+            <div class="menu-item active" onclick="showPage('dashboard', this)">
+                <i class="fas fa-home"></i> Dashboard
+            </div>
+            <div class="menu-item" onclick="showPage('traps', this)">
+                <i class="fas fa-map-marked-alt"></i> Traps
+            </div>
+            <div class="menu-item" onclick="showPage('analytics',this)">
+                <i class="fas fa-chart-line"></i> Analytics
+            </div>
+            <div class="menu-item" onclick="showPage('settings', this)">
+                <i class="fas fa-tools"></i> Admin
+            </div>
+        </div>
+        <div class="user-menu">
+            <i class="fas fa-user"></i>
+            <span id="topMenuUserLabel"></span>
+            <a href="/logout" style="color: white; margin-left: 15px; text-decoration: none;">
+                <i class="fas fa-sign-out-alt"></i> Logout
+            </a>
+        </div>
+    </div>
+    
+    <!-- Main Content -->
+    <div class="content">
+        <!-- Dashboard Page -->
+        <div id="dashboard" class="page active">
+            <h1 style="margin-bottom: 20px;">Dashboard</h1>
+            
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <div class="icon"><i class="fas fa-map-pin"></i></div>
+                    <div class="value" id="totalTraps">0</div>
+                    <div class="label">Total Traps</div>
+                </div>
+                <div class="stat-card">
+                    <div class="icon"><i class="fas fa-heartbeat"></i></div>
+                    <div class="value" id="activeTraps">0</div>
+                    <div class="label">Active (1h)</div>
+                </div>
+                <div class="stat-card">
+                    <div class="icon"><i class="fas fa-exclamation-triangle"></i></div>
+                    <div class="value" id="triggeredTraps">0</div>
+                    <div class="label">Triggered</div>
+                </div>
+                <div class="stat-card">
+                    <div class="icon"><i class="fas fa-bell"></i></div>
+                    <div class="value" id="eventsToday">0</div>
+                    <div class="label">Events Today</div>
+                </div>
+            </div>
+            
+            <div class="panel">
+                <h2>Recent Events</h2>
+                <div style="margin-bottom: 10px; display: flex; gap: 15px; align-items: center; flex-wrap: wrap;">
+
+            <div style="display:flex; gap:8px; align-items:center;">
+                <label>Time Range:</label>
+
+                <select id="eventTimeRange" onchange="currentPage = 1; loadDashboard();">
+                    <option value="latest" selected>Latest (50 events)</option>
+                    <option value="24h">Last 24 Hours</option>
+                    <option value="7d">Last 7 Days</option>
+                    <option value="30d">Last 30 Days</option>
+                    <option value="12m">Last 12 Months</option>
+                    <option value="all">All Time</option>
+                </select>
+            </div>
+
+            <span id="eventTotalCount" style="margin-left:10px; font-weight:bold;"></span>
+        </div>
+
+        <table id="recentEventsTable">
+                    <thead>
+                    </thead>
+                    <tr>
+                        <th>Trap Name</th>
+                        <th>Group</th>
+                        <th>Date</th>
+                        <th style="position:relative; white-space:nowrap;">
+
+                            Event Type
+
+                            <i
+                                class="fas fa-filter"
+                                style="
+                                    margin-left:6px;
+                                    cursor:pointer;
+                                    color:#666;
+                                "
+                                onclick="toggleDashboardEventTypeFilter()"
+                            ></i>
+
+                            <div
+                                id="dashboardEventTypeDropdown"
+                                style="
+                                    display:none;
+                                    position:absolute;
+                                    top:100%;
+                                    left:0;
+                                    background:#fff;
+                                    border:1px solid #ccc;
+                                    padding:10px;
+                                    z-index:1000;
+                                    min-width:200px;
+                                    max-height:250px;
+                                    overflow:auto;
+                                "
+                            >
+                                <div id="dashboardEventTypeList"></div>
+                            </div>
+
+                        </th>
+                        <th>Chirp</th>
+                        <th>Gas</th>
+                        <th>Lure</th>
+                    </tr>
+                    <tbody id="recentEventsBody">
+                        <tr><td colspan="5" style="text-align: center;">Loading...</td></tr>
+                    </tbody>
+                </table>
+                <div style="margin-top:10px;">
+                    <button class="btn btn-secondary" onclick="prevPage()">Prev</button>
+                    <button class="btn btn-secondary" onclick="nextPage()">Next</button>
+                    <span id="pageInfo" style="margin-left:10px;"></span>
+                </div>
+            </div>
+        </div> <!-- end dashboard -->
+        
+
+<!-- Traps Page -->
+<div id="traps" class="page">
+    <h1 style="margin-bottom: 20px;">Trap Management</h1>
+
+    <!-- ✅ TOOLBAR (restored) -->
+    <div class="toolbar">
+        <input type="text" class="search" id="trapSearch" placeholder="Search traps..."
+            oninput="debouncedTrapSearch(this.value)">
+
+        <button class="btn btn-secondary" onclick="clearTrapSearch()" id="trapSearchClearBtn" style="display:none;">
+            <i class="fas fa-times"></i> Clear
+        </button>
+
+        <button class="btn btn-success" onclick="showModal('addTrapModal')">
+            <i class="fas fa-plus"></i> Add Trap
+        </button>
+
+        <button class="btn btn-secondary" onclick="syncMeshtastic()">
+            <i class="fas fa-sync"></i> Sync Meshtastic
+        </button>
+
+        <div id="bulkEditBtn" style="display:none; position:relative;">
+            <button class="btn btn-secondary" onclick="toggleBulkEditMenu()"
+                style="display:flex; align-items:center; gap:6px;">
+                <i class="fas fa-edit"></i> Edit Selected
+                <i class="fas fa-chevron-down" style="font-size:11px;"></i>
+            </button>
+            <div id="bulkEditMenu" style="
+                display:none;
+                position:absolute;
+                top:100%;
+                left:0;
+                background:white;
+                border:1px solid #ccc;
+                border-radius:6px;
+                box-shadow:0 2px 8px rgba(0,0,0,0.15);
+                z-index:1000;
+                min-width:180px;
+                overflow:hidden;
+            ">
+                <div class="bulk-menu-item" onclick="bulkChangeGroup()"
+                    style="padding:10px 14px; cursor:pointer; border-bottom:1px solid #eee;">
+                    <i class="fas fa-layer-group" style="margin-right:8px; color:#27ae60;"></i>
+                    Change Group
+                </div>
+                <div class="bulk-menu-item" onclick="bulkDelete()"
+                    style="padding:10px 14px; cursor:pointer; color:#e74c3c;">
+                    <i class="fas fa-trash" style="margin-right:8px;"></i>
+                    Delete Selected
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- ✅ PANEL — map + timeline controls -->
+    <div class="panel" style="padding: 10px 15px;">
+
+        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; flex-wrap:wrap; gap:10px;">
+            <h2 style="margin:0;">Trap Nodes (<span id="trapCount">0</span>)</h2>
+        </div>
+
+        <div id="trapTimelineControls" style="display:none; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:8px; padding:8px 10px; background:#f8f9fa; border-radius:6px;">
+            <div style="display:flex; flex-direction:column; gap:2px;">
+                <span style="font-size:11px; font-weight:600; color:#7f8c8d; text-transform:uppercase; letter-spacing:0.5px;">Heatmap Time Interval</span>
+                <button id="trapAllTimeBtn" class="btn btn-success" onclick="setTrapAllTime()"
+                    style="white-space:nowrap; font-size:13px;">
+                    All Time
+                </button>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:4px; min-width:260px;">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <span id="trapTimelineLabel" style="font-size:12px; font-weight:600; color:#2c3e50;">All Time</span>
+                    <span id="trapWindowLabel" style="font-size:11px; color:#7f8c8d;">12-month window</span>
+                </div>
+                <input type="range" id="trapTimelineSlider"
+                    min="0" max="100" value="0"
+                    style="width:100%; cursor:pointer; accent-color:#27ae60;"
+                    oninput="onTrapSliderInput(this.value)"
+                    onchange="onTrapSliderChange(this.value)">
+                <div style="display:flex; justify-content:space-between;">
+                    <span id="trapSliderMinLabel" style="font-size:10px; color:#95a5a6;">...</span>
+                    <span id="trapSliderMaxLabel" style="font-size:10px; color:#95a5a6;">...</span>
+                </div>
+            </div>
+            <button id="trapPlayBtn" class="btn btn-secondary" onclick="toggleTrapPlay()"
+                style="font-size:18px; width:38px; height:38px; padding:0; display:flex; align-items:center; justify-content:center;">
+                ▶
+            </button>
+        </div>
+
+        <div style="position:relative; margin-bottom:10px;">
+            <div id="map" style="height:500px;"></div>
+
+            <!-- Map Layer Controls -->
+            <div style="position:absolute; top:10px; right:10px; z-index:1000; display:flex; gap:5px; flex-wrap:wrap;">
+                <button class="btn btn-secondary" onclick="setMapView('street')">Street</button>
+                <button class="btn btn-secondary" onclick="setMapView('satellite')">Satellite</button>
+                <button class="btn btn-secondary" onclick="setMapView('topo')">Topo</button>
+                <button class="btn btn-secondary" id="heatmapToggleBtn" onclick="toggleHeatmap()">Heatmap</button>
+                <div id="heatmapControls" style="display:none; align-items:center; gap:6px;">
+                    <label style="font-size:12px; color:#333; margin:0; white-space:nowrap; background:white; padding:2px 4px; border-radius:3px;">Intensity</label>
+                    <input type="range" id="heatmapIntensity" min="1" max="10" value="4"
+                        style="width:80px; cursor:pointer;"
+                        oninput="onHeatmapIntensityChange(this.value)">
+                    <span id="heatmapIntensityVal" style="font-size:12px; color:#333; background:white; padding:2px 4px; border-radius:3px; min-width:14px;">4</span>
+                </div>
+            </div>
+
+            <!-- Legend -->
+            <div style="position:absolute; bottom:10px; right:10px; z-index:1000; background:white; padding:8px 10px; border-radius:8px; box-shadow:0 2px 6px rgba(0,0,0,0.2); font-size:12px;">
+                <div style="font-weight:600; margin-bottom:5px;">Trap Status</div>
+                <div><span style="color:green;">●</span> Active</div>
+                <div><span style="color:red;">●</span> Triggered</div>
+                <div><span style="color:orange;">●</span> Tampered</div>
+                <div><span style="color:gray;">●</span> Offline</div>
+            </div>
+        </div> <!-- closes position:relative map wrapper -->
+
+        <!-- ✅ TABLE -->
+        <table id="trapsTable">
+            <thead>
+                <tr>
+                    <th class="checkbox-cell">
+                        <input type="checkbox" id="selectAll" onchange="toggleSelectAll()">
+                    </th>
+                    <th onclick="sortTable('name')" style="cursor:pointer;">
+                        Name <span class="sort-icon"><i class="fas fa-sort"></i></span>
+                    </th>
+                    <th style="position:relative;">
+                        <span onclick="sortTable('group')" style="cursor:pointer;">
+                            Group <span class="sort-icon"><i class="fas fa-sort"></i></span>
+                        </span>
+                        <i id="groupFilterIcon" class="fas fa-filter"
+                            style="cursor:pointer; margin-left:6px;"
+                            onclick="toggleGroupFilter()"></i>
+                        <div id="groupFilterDropdown" style="
+                            display:none;
+                            position:absolute;
+                            background:white;
+                            border:1px solid #ccc;
+                            border-radius:6px;
+                            padding:10px;
+                            z-index:1000;
+                            min-width:180px;
+                            box-shadow:0 2px 8px rgba(0,0,0,0.15);
+                            top:100%;
+                            left:0;
+                        ">
+                            <div style="margin-bottom:6px; padding-bottom:6px; border-bottom:1px solid #eee;">
+                                <label style="font-weight:600; cursor:pointer;">
+                                    <input type="checkbox" id="groupSelectAll"
+                                        onchange="toggleGroupSelectAll(this.checked)">
+                                    Select All
+                                </label>
+                            </div>
+                            <div id="groupFilterList"></div>
+                            <div style="margin-top:8px; display:flex; gap:6px;">
+                                <button class="btn btn-success" style="flex:1; font-size:12px;"
+                                    onclick="applyGroupFilter()">Apply</button>
+                                <button class="btn btn-secondary" style="flex:1; font-size:12px;"
+                                    onclick="clearGroupFilter()">Clear</button>
+                            </div>
+                        </div>
+                    </th>
+                    <th onclick="sortTable('state')" style="cursor:pointer;">
+                        Status <span class="sort-icon"><i class="fas fa-sort"></i></span>
+                    </th>
+                    <th>Battery</th>
+                    <th onclick="sortTable('lastSeen')" style="cursor:pointer;">
+                        Last Seen <span class="sort-icon"><i class="fas fa-sort"></i></span>
+                    </th>
+                    <th>Source</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody id="trapsBody">
+                <tr><td colspan="8" style="text-align: center;">Loading...</td></tr>
+            </tbody>
+        </table>
+
+    </div> <!-- closes panel -->
+</div> <!-- closes traps page -->
+ 
+        <!-- Analytics Page -->
+        <div id="analytics" class="page">
+            <h1 style="margin-bottom: 20px;">Analytics</h1>
+            <div style="margin-bottom: 15px; display: flex; gap: 10px; align-items: center;">
+                <label>Timeframe:</label>
+                <select id="timeframeSelect" onchange="loadAnalytics()">
+                </select>
+                <div style="position: relative;">
+                   <button onclick="toggleEventTypeDropdown()" class="btn">
+                       Event Types <i class="fas fa-chevron-down" style="font-size:11px; margin-left:4px;"></i>
+                   </button>                    
+
+                   <div
+                       id="eventTypeDropdown"
+                       style="
+                           display:none;
+                           position:absolute;
+                           background:#fff;
+                           border:1px solid #ccc;
+                           padding:10px;
+                           z-index:1000;
+                           min-width:220px;
+                           max-height:300px;
+                           overflow:auto;
+                       "
+                   >
+                       <div id="eventTypeList"></div>
+                   </div>
+               </div>
+            </div>
+            
+            <div class="panel">
+                <h2 id="monthlyChartTitle">Events by Month</h2>
+                <canvas id="monthlyChart" style="max-height: 400px;"></canvas>
+                <div style="font-size: 0.8em; color: #888; margin-top: 4px;">
+                    Tip: Click and drag on the chart to filter all analytics to a custom date range.
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2 id="mostActiveTrapsTitle">Most Active Traps</h2>
+                <canvas id="mostActiveTrapsChart" style="max-height: 400px;"></canvas>
+            </div>
+
+            <div class="panel">
+                <h2 id="seasonalChartTitle">Events by Season</h2>
+                <canvas id="seasonalChart" style="max-height: 400px;"></canvas>
+            </div>
+            
+            <div class="panel">
+                <h2 id="timeChartTitle">Events by Time of Day</h2>
+                <canvas id="timeChart" style="max-height: 400px;"></canvas>
+            </div>
+        </div>
+        
+        <!-- Settings Page -->
+        <div id="settings" class="page">
+            <h1 style="margin-bottom: 20px;">Admin</h1>
+            
+            <div class="panel">
+                <h2>System Settings</h2>
+                
+                <div class="form-group">
+                    <label>Timezone</label>
+                    <select id="timezone">
+                        <option value="Pacific/Auckland">Pacific/Auckland (NZ)</option>
+                        <option value="Australia/Sydney">Australia/Sydney</option>
+                        <option value="UTC">UTC</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Date Format</label>
+
+                    <select id="dateFormat">
+                        <option value="dd-mmm-yyyy">01-Feb-2027</option>
+                        <option value="dd-mm-yyyy">01-02-2027</option>
+                        <option value="mm-dd-yyyy">02-01-2027 (US)</option>
+                        <option value="yyyy-mm-dd">2027-02-01</option>
+                    </select>
+                </div> 
+                <button class="btn btn-success" onclick="saveSettings()">Save Settings</button>
+            </div>
+            
+            <!-- Import Good Nature Traps Panel -->
+            <div class="panel">
+                <h2>Import Good Nature Traps</h2>
+                <p>Upload a <strong>Good Nature Summary (last 12 months)</strong> CSV export to create or update trap records.</p>
+                <p><strong>Expected columns:</strong>
+                    <code>Group Name</code>, <code>Trap Name</code>, <code>Total Kills</code>,
+                    <code>Last Synced</code>, <code>Operating Rate Last 12 Months</code>,
+                    <code>Remaining Strikes</code>, <code>Date CO2 Replaced</code>,
+                    <code>Remaining Paste</code>, <code>Date Paste Replaced</code>,
+                    <code>Latitude</code>, <code>Longitude</code>
+                </p>
+                <p>If a trap name already exists it will be <strong>updated</strong>. New trap names will be <strong>inserted</strong>. Latitude and longitude are not overwritten on update.</p>
+                <div class="upload-area" id="gnSummaryUploadArea">
+                    <i class="fas fa-leaf" style="font-size: 48px; color: #95a5a6; margin-bottom: 15px;"></i>
+                    <p>Drop Good Nature Summary CSV here or click to browse</p>
+                    <input type="file" id="gnSummaryCsvInput" accept=".csv" style="display: none;">
+                </div>
+                <div id="gnImportStatus" style="margin-top: 12px; display: none;"></div>
+            </div>
+
+ 
+            <div class="panel">
+                <h2>Import Good Nature Kill Data</h2>
+                <p>Upload CSV file with columns: Group Name, Trap Name, Kill Time (Pacific/Auckland), Temperature</p>
+                
+                <div class="upload-area" id="csvUploadArea">
+                    <i class="fas fa-file-csv" style="font-size: 48px; color: #95a5a6; margin-bottom: 15px;"></i>
+                    <p>Drop CSV file here or click to browse</p>
+                    <input type="file" id="csvFileInput" accept=".csv" style="display: none;">
+                </div>
+            </div>
+
+<!-- Import GPX Panel -->
+            <div class="panel">
+                <h2>Import Traps from GPX</h2>
+                <p>Upload a GPX file exported from a GPS device or mapping app to update trap locations and add new traps.</p>
+                <p style="font-size:13px; color:#7f8c8d; margin-top:6px;">The import runs in two steps — first it <strong>analyses</strong> the file and shows a report, then you <strong>confirm</strong> what to import. The report will show:</p>
+                <ul style="font-size:13px; color:#7f8c8d; margin-top:6px; padding-left:20px; line-height:1.8;">
+                    <li>✅ <strong>Location updates</strong> — traps matched by name whose GPS coordinates will be updated to the new measured position</li>
+                    <li>➕ <strong>New traps</strong> — waypoints not found in the database, which can be added with a chosen trap type</li>
+                    <li>📍 <strong>Co-located</strong> — waypoints within 10m of an existing trap but with a different name (e.g. a Trapinator next to a Good Nature trap) — you choose whether to add as new, update the existing location, or skip</li>
+                    <li>⚠️ <strong>Not in GPX</strong> — traps in the database with no matching GPX waypoint, listed for information only</li>
+                    <li>🚫 <strong>Skipped</strong> — waypoints that don't look like trap names (camps, notes etc) and are automatically excluded</li>
+                </ul>
+                <p style="font-size:13px; color:#7f8c8d; margin-top:6px;">Only waypoints with names matching a trap naming pattern (e.g. <code>TAL 1</code>, <code>VBL 17</code>, <code>DOC150-1</code>) are considered. The trap name in the database always takes precedence over the GPX waypoint name.</p>
+
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px;">
+                    <button class="btn btn-secondary" onclick="showModal('importModal')">
+                        <i class="fas fa-upload"></i> Import GPX File
+                    </button>
+                </div>
+            </div>
+
+<!-- Import Field Data Panel -->
+            <div class="panel">
+                <h2>Import Field Event Data</h2>
+                <p>Upload a CSV file containing trap visit records from field trips.</p>
+                <p><strong>Required CSV columns:</strong>
+                    <code>trap_name</code>, <code>event_time</code>
+                </p>
+                <p><strong>Optional columns:</strong>
+                    <code>event_type</code>, <code>battery_level</code>, <code>notes</code>,
+                    <code>chirp_status</code>, <code>gas_status</code>, <code>lure_status</code>,
+                    <code>recorded_hits</code>, <code>serviced_by</code>,
+                    <code>wildlife_observations</code>, <code>trap_gn_notes</code>
+                </p>
+                <p><strong>Date format:</strong> <code>DD/MM/YYYY</code> or <code>YYYY-MM-DD HH:MM:SS</code>.
+                   <code>group_name</code> is looked up automatically from the trap name — do not include it in the CSV.</p>
+                <div class="upload-area" id="fieldEventsUploadArea">
+                    <i class="fas fa-map-marked-alt" style="font-size: 48px; color: #95a5a6; margin-bottom: 15px;"></i>
+                    <p>Drop field data CSV here or click to browse</p>
+                    <input type="file" id="fieldEventsCsvInput" accept=".csv" style="display: none;">
+                </div>
+                <div id="fieldImportStatus" style="margin-top: 12px; display: none;"></div>
+            </div>
+
+            <!-- Export Event Data Panel -->
+            <div class="panel">
+                <h2>Export Event Data</h2>
+                <p>Download trap event records as a CSV file. Optionally filter by date range or event type.</p>
+                <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 16px;">
+                    <div class="form-group" style="margin: 0;">
+                        <label>Event Type</label>
+                        <select id="exportEventType">
+                            <option value="">All event types</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin: 0;">
+                        <label>Date From</label>
+                        <input type="date" id="exportDateFrom">
+                    </div>
+                    <div class="form-group" style="margin: 0;">
+                        <label>Date To</label>
+                        <input type="date" id="exportDateTo">
+                    </div>
+                    <button class="btn btn-success" onclick="exportEventData()">
+                        <i class="fas fa-download"></i> Export CSV
+                    </button>
+                </div>
+                <div id="exportStatus" style="margin-top: 8px;"></div>
+            </div>
+
+           <div id="usersSection" class="panel">
+           <h3>User Management</h3>
+           <div id="userManagementControls">
+               <div style="margin-bottom: 15px; display: flex; gap: 10px;">
+                   <input type="text" id="newUsername" placeholder="Username">
+                   <input type="password" id="newUserPassword" placeholder="Password">
+                   <select id="newUserRole">
+                       <option value="user">User</option>
+                       <option value="admin">Admin</option>
+                   </select>
+                   <button class="btn btn-success" onclick="createUser()">Add User</button>
+               </div>
+           </div>
+           <table id="usersTable">
+              <thead>
+                 <tr>
+                   <th>Username</th>
+                   <th>Role</th>
+                   <th>Created</th>
+                   <th>Action</th>
+                 </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+         </div> 
+         <div class="panel">
+            <h3>My Account</h3>
+         
+             <p><b>Username:</b> <span id="myUsername"></span></p>
+             <p><b>Role:</b> <span id="myRole"></span></p>
+         
+             <hr>
+
+             <h4>Change Password</h4>
+
+             <div class="form-group">
+                 <label>Current Password</label>
+                 <input type="password" id="currentPassword">
+             </div>
+
+             <div class="form-group">
+                 <label>New Password</label>
+                 <input type="password" id="newPassword">
+             </div>
+
+             <button class="btn btn-success" onclick="changePassword()">Update Password</button>
+         </div>
+        </div>
+    </div>
+    
+    <!-- Modals -->
+    <!-- Import GPX Modal -->
+    <div id="importModal" class="modal">
+        <div class="modal-content" style="max-width:750px; max-height:85vh; overflow-y:auto;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <h3>Import Traps from GPX</h3>
+                <span class="close" onclick="closeModal('importModal')">&times;</span>
+            </div>
+
+            <!-- Step 1: File selection -->
+            <div id="gpxStep1">
+                <div class="upload-area" id="gpxUploadArea">
+                    <i class="fas fa-map-marked-alt" style="font-size:40px; color:#95a5a6; margin-bottom:10px;"></i>
+                    <p>Drop GPX file here or click to browse</p>
+                    <button type="button" class="btn btn-secondary"
+                        onclick="document.getElementById('gpxFileInput').click()">
+                        Choose File
+                    </button>
+                    <input type="file" id="gpxFileInput" accept=".gpx" style="display:none;">
+                </div>
+                <div id="importStatus" style="margin-top:8px; color:#7f8c8d; font-size:13px;"></div>
+                <p style="font-size:12px; color:#7f8c8d; margin-top:10px;">
+                    Group assignment for new traps will be set in the report after analysis.
+                </p>
+                <button id="gpxAnalyseBtn" class="btn btn-success" style="margin-top:15px;"
+                    onclick="submitGPXAnalyse()" disabled>
+                    <i class="fas fa-search"></i> Analyse File
+                </button>
+            </div>
+
+            <!-- Step 2: Report -->
+            <div id="gpxStep2" style="display:none;">
+                <div id="gpxReport"></div>
+                <div style="margin-top:16px; display:flex; gap:10px;">
+                    <button class="btn btn-success" onclick="submitGPXConfirmed()">
+                        <i class="fas fa-check"></i> Confirm Import
+                    </button>
+                    <button class="btn btn-secondary" onclick="gpxBackToStep1()">
+                        <i class="fas fa-arrow-left"></i> Back
+                    </button>
+                </div>
+                <div id="gpxImportResult" style="margin-top:10px;"></div>
+            </div>
+        </div>
+    </div> 
+
+    <!-- Add Trap Modal -->
+    <div id="addTrapModal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3>Add New Trap</h3>
+                <span class="close" onclick="closeModal('addTrapModal')">&times;</span>
+            </div>
+            <div class="form-group">
+                <label>Trap Name *</label>
+                <input type="text" id="newTrapName" placeholder="e.g., VAL1">
+            </div>
+            <div class="form-group">
+                <label>Group</label>
+                <input type="text" id="newTrapGroup" placeholder="e.g., Valley A">
+            </div>
+            <div class="form-group">
+                <label>Latitude *</label>
+                <input type="number" step="0.000001" id="newTrapLat" placeholder="-45.389388">
+            </div>
+            <div class="form-group">
+                <label>Longitude *</label>
+                <input type="number" step="0.000001" id="newTrapLon" placeholder="167.475806">
+            </div>
+            <button class="btn btn-success" onclick="addTrap()">Add Trap</button>
+        </div>
+    </div>
+
+    <!-- Edit Trap Modal -->
+    <div id="editTrapModal" class="modal">
+        <div class="modal-content">
+            <h3>Edit Trap</h3>
+
+            <input type="hidden" id="editTrapId">
+
+            <div class="form-group">
+                <label>Name</label>
+                <input type="text" id="editTrapName">
+            </div>
+
+            <div class="form-group">
+                <label>Group</label>
+                <select id="editTrapGroup"></select>
+            </div>
+
+            <button class="btn btn-success" onclick="saveTrapEdit()">Save</button>
+            <button class="btn" onclick="closeModal('editTrapModal')">Cancel</button>
+        </div>
+    </div>
+
+    <!-- Bulk Change Group Modal -->
+    <div id="bulkChangeGroupModal" class="modal">
+        <div class="modal-content">
+            <h3>Change Group for Selected Traps</h3>
+            <p id="bulkChangeGroupCount" style="color:#7f8c8d; margin-bottom:12px;"></p>
+            <div class="form-group">
+                <label>New Group</label>
+                <select id="bulkGroupSelect" style="width:100%;"></select>
+            </div>
+            <div style="display:flex; gap:10px; margin-top:16px;">
+                <button class="btn btn-success" onclick="saveBulkGroupChange()">Apply</button>
+                <button class="btn btn-secondary" onclick="closeModal('bulkChangeGroupModal')">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Trap Event Modal -->
+    <div id="trapEventModal" style="
+        display:none;
+        position:fixed;
+        top:0;
+        left:0;
+        width:100%;
+        height:100%;
+        background:rgba(0,0,0,0.5);
+        z-index:9999;
+        ">
+
+        <div style="
+            background:#fff;
+            width:60%;
+            max-width:650px;
+            margin:60px auto;
+            padding:20px;
+            border-radius:8px;
+            max-height:80vh;
+            overflow:auto;
+            position:relative;
+        ">
+
+            <!-- CLOSE BUTTON -->
+            <button
+                onclick="closeTrapModal()"
+                style="
+                    position:absolute;
+                    top:10px;
+                    right:10px;
+                    border:none;
+                    background:none;
+                    font-size:22px;
+                    cursor:pointer;
+                "
+            >
+                ×
+            </button>
+
+            <!-- TITLE -->
+            <h3 id="trapEventTitle">Trap Events</h3>
+    
+            <!-- CONTENT -->
+            <div id="trapEventContent"></div>
+    
+        </div>
+    </div>
+ 
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.heat/0.2.0/leaflet-heat.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="/static/dashboard.js"></script> 
+</body>
+</html>

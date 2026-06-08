@@ -1,0 +1,11 @@
+*.db
+*.db-backup
+*.log
+gateway.log
+__pycache__/
+*.pyc
+.env
+uploads/
+*.backup
+templates/dashboard.2026*.html
+start_enhanced_gateway.sh
