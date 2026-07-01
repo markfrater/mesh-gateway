@@ -1,25 +1,29 @@
-def meshtastic_loop():print("🔥 RUNNING THIS GATEWAY FILE:", __file__)
-
 #!/usr/bin/env python3
 """
 Trap Network Gateway - Enhanced Edition
 Features: Authentication, Meshtastic sync, Events tracking, Multi-menu dashboard
 """
+from dotenv import load_dotenv
+load_dotenv('/home/mark/mesh-gateway/.env')
 
 import sqlite3
 import json
+import requests as req_lib
 import xml.etree.ElementTree as ET
 import csv
 from datetime import datetime
 from pubsub import pub
 import meshtastic.serial_interface
 from meshtastic.serial_interface import SerialInterface
-from flask import Flask, request, jsonify, render_template, redirect, url_for, session
+from flask import Flask, request, jsonify, render_template, redirect, url_for, session, send_from_directory
 from flask_socketio import SocketIO, emit
 from twilio.rest import Client
 import struct
 import os
 import subprocess
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from functools import wraps
@@ -37,6 +41,20 @@ TWILIO_WHATSAPP_NUMBER = 'whatsapp:+14155238886'
 MY_WHATSAPP_NUMBER = 'whatsapp:+64XXXXXXXXX'
 MESHTASTIC_PORT = '/dev/ttyACM0'
 
+# ============== EMAIL CONFIGURATION ==============
+# SMTP configuration for sending emails
+SMTP_SERVER = os.getenv('SMTP_SERVER', 'localhost')
+SMTP_PORT = int(os.getenv('SMTP_PORT', '587'))
+SMTP_USERNAME = os.getenv('SMTP_USERNAME', '')
+SMTP_PASSWORD = os.getenv('SMTP_PASSWORD', '')
+SMTP_FROM_EMAIL = os.getenv('SMTP_FROM_EMAIL', 'noreply@irisburn.local')
+SMTP_USE_TLS = os.getenv('SMTP_USE_TLS', 'true').lower() == 'true'
+
+# Auth config
+MAX_FAILED_LOGINS = 5          # attempts before suspension
+SUSPEND_DURATION_SECONDS = 900 # 15 minutes
+BASE_URL = os.getenv('BASE_URL', 'http://localhost:5000')
+
 UPLOAD_FOLDER = '/home/mark/uploads'
 ALLOWED_EXTENSIONS = {'gpx', 'csv'}
 
@@ -48,7 +66,7 @@ def init_database():
     conn = sqlite3.connect('trap_network.db')
     c = conn.cursor()
     
-    # Users table
+    # Users table - create with basic schema only
     c.execute('''
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,14 +77,16 @@ def init_database():
         )
     ''')
     
-    # Create default admin user (password: admin123)
-    try:
-        c.execute('''
-            INSERT INTO users (username, password_hash, role, created_date)
-            VALUES (?, ?, ?, ?)
-        ''', ('admin', generate_password_hash('admin123'), 'admin', int(datetime.now().timestamp())))
-    except sqlite3.IntegrityError:
-        pass  # Admin already exists
+    # Project admins junction table (many admins per project)
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS project_admins (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            assigned_date INTEGER,
+            UNIQUE(project_id, user_id)
+        )
+    ''')
     
     # Trap nodes table
     c.execute('''
@@ -89,7 +109,7 @@ def init_database():
     
     # Add Good Nature summary columns to nodes table
     gn_columns = [
-        ("total_kills", "INTEGER"),
+        ("total_strikes", "INTEGER"),
         ("last_synced", "INTEGER"),
         ("operating_rate", "REAL"),
         ("remaining_strikes", "INTEGER"),
@@ -207,6 +227,7 @@ def init_database():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT UNIQUE NOT NULL,
             description TEXT,
+            created_by INTEGER REFERENCES users(id),
             created_date INTEGER
         )
     ''')
@@ -216,6 +237,86 @@ def init_database():
         INSERT OR IGNORE INTO projects (id, name, description, created_date)
         VALUES (1, 'Irisburn Valleys', 'Default project for existing Irisburn data', ?)
     ''', (int(datetime.now().timestamp()),))
+
+    # Billing Plans table
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS billing_plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            slug TEXT UNIQUE NOT NULL,
+            description TEXT,
+            max_projects INTEGER,
+            max_users INTEGER,
+            max_traps INTEGER,
+            price_cents INTEGER DEFAULT 0,
+            created_date INTEGER
+        )
+    ''')
+
+    # Insert default billing plans
+    default_plans = [
+        ('Home User', 'home_user', 'Perfect for small DIY projects', 1, 2, 5, 0),
+        ('Small Community', 'small_community', 'Small community monitoring', 1, 20, 100, 0),
+        ('Large Community', 'large_community', 'Large community network', 5, 100, 500, 0),
+    ]
+    for plan in default_plans:
+        c.execute('''
+            INSERT OR IGNORE INTO billing_plans (name, slug, description, max_projects, max_users, max_traps, price_cents, created_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (*plan, int(datetime.now().timestamp())))
+
+    # Subscriptions table
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL REFERENCES projects(id),
+            billing_plan_id INTEGER NOT NULL REFERENCES billing_plans(id),
+            start_date INTEGER,
+            end_date INTEGER,
+            renewal_date INTEGER,
+            status TEXT DEFAULT 'active',
+            stripe_subscription_id TEXT,
+            UNIQUE(project_id)
+        )
+    ''')
+
+    # Feature Flags table
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS feature_flags (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL REFERENCES projects(id),
+            feature_key TEXT NOT NULL,
+            enabled BOOLEAN DEFAULT 1,
+            value TEXT,
+            UNIQUE(project_id, feature_key)
+        )
+    ''')
+    # Seed Collection table — beech mast seed rain data (DOC seed monitoring).
+    # Only one MonitoringPlace is stored at a time; importing replaces all rows.
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS seed_collection (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            monitoring_place TEXT,
+            date_collected INTEGER,
+            species_name TEXT,
+            average INTEGER,
+            cumsum_year INTEGER
+        )
+    ''')
+
+    # Seed default subscription for project 1 with Home User plan
+    c.execute('''
+        SELECT id FROM subscriptions WHERE project_id = 1
+    ''')
+    if not c.fetchone():
+        c.execute('''
+            SELECT id FROM billing_plans WHERE slug = 'home_user'
+        ''')
+        plan_id = c.fetchone()[0]
+        c.execute('''
+            INSERT INTO subscriptions (project_id, billing_plan_id, start_date, renewal_date, status)
+            VALUES (1, ?, ?, ?, 'active')
+        ''', (plan_id, int(datetime.now().timestamp()), int(datetime.now().timestamp())))
 
     # Add project_id to groups if not exists
     try:
@@ -235,6 +336,78 @@ def init_database():
     # Set all existing nodes to project 1
     c.execute("UPDATE nodes SET project_id = 1 WHERE project_id IS NULL")
 
+    # ========== MIGRATIONS (Run before creating default records) ==========
+    
+    # Migration: Add email columns to users table
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN email TEXT")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN email_verified BOOLEAN DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN verification_token TEXT")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'active'")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE nodes ADD COLUMN description TEXT")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE trap_events ADD COLUMN import_date INTEGER")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN last_failed_login INTEGER")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN suspended_until INTEGER")
+    except sqlite3.OperationalError:
+        pass
+    # Ensure all existing users are active
+    c.execute("UPDATE users SET status = 'active' WHERE status IS NULL")
+
+    # Migration: Add created_by to projects table
+    try:
+        c.execute("ALTER TABLE projects ADD COLUMN created_by INTEGER REFERENCES users(id)")
+    except sqlite3.OperationalError:
+        pass
+
+    # Migration: Add FOREIGN KEY constraints to project_admins if not present
+    try:
+        c.execute("ALTER TABLE project_admins ADD COLUMN project_id_fk INTEGER REFERENCES projects(id)")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE project_admins ADD COLUMN user_id_fk INTEGER REFERENCES users(id)")
+    except sqlite3.OperationalError:
+        pass
+
+    # Migration: Migrate existing 'admin' role to 'superuser'
+    c.execute("UPDATE users SET role = 'superuser' WHERE role = 'admin'")
+
+    # ========== Create default records (after migrations) ==========
+
+    # Create default superuser (password: admin123)
+    try:
+        c.execute('''
+            INSERT INTO users (username, password_hash, role, email_verified, created_date)
+            VALUES (?, ?, ?, ?, ?)
+        ''', ('admin', generate_password_hash('admin123'), 'superuser', 1, int(datetime.now().timestamp())))
+    except sqlite3.IntegrityError:
+        pass  # Admin already exists
+
     conn.commit()
     conn.close()
 
@@ -243,9 +416,183 @@ init_database()
 # Create upload folder
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
+# ============== BILLING HELPERS ==============
+
+def get_project_plan(project_id):
+    """Get the current billing plan for a project"""
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    c.execute('''
+        SELECT bp.* FROM billing_plans bp
+        JOIN subscriptions s ON bp.id = s.billing_plan_id
+        WHERE s.project_id = ? AND s.status = 'active'
+    ''', (project_id,))
+    
+    row = c.fetchone()
+    conn.close()
+    
+    if not row:
+        return None
+    
+    return {
+        'id': row[0],
+        'name': row[1],
+        'slug': row[2],
+        'description': row[3],
+        'max_projects': row[4],
+        'max_users': row[5],
+        'max_traps': row[6],
+        'price_cents': row[7]
+    }
+
+def check_feature_quota(project_id, feature_name, current_count):
+    """Check if adding one more item would exceed quota"""
+    plan = get_project_plan(project_id)
+    
+    if not plan:
+        # No subscription = default (Home User) limits
+        plan = {
+            'max_projects': 1,
+            'max_users': 2,
+            'max_traps': 5
+        }
+    
+    # Check against plan limits
+    if feature_name == 'traps':
+        return current_count < plan['max_traps']
+    elif feature_name == 'users':
+        return current_count < plan['max_users']
+    elif feature_name == 'projects':
+        return current_count < plan['max_projects']
+    
+    return True
+
+def get_feature_limits(project_id):
+    """Get current usage and limits for a project"""
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    plan = get_project_plan(project_id)
+    if not plan:
+        plan = {
+            'max_projects': 1,
+            'max_users': 2,
+            'max_traps': 5
+        }
+    
+    # Count current resources
+    c.execute('SELECT COUNT(*) FROM nodes WHERE project_id = ?', (project_id,))
+    trap_count = c.fetchone()[0]
+    
+    c.execute('SELECT COUNT(*) FROM project_admins WHERE project_id = ?', (project_id,))
+    user_count = c.fetchone()[0]
+    
+    conn.close()
+    
+    return {
+        'max_traps': plan['max_traps'],
+        'trap_count': trap_count,
+        'trap_percentage': int((trap_count / plan['max_traps']) * 100) if plan['max_traps'] > 0 else 0,
+        'max_users': plan['max_users'],
+        'user_count': user_count,
+        'user_percentage': int((user_count / plan['max_users']) * 100) if plan['max_users'] > 0 else 0,
+        'max_projects': plan['max_projects'],
+    }
+
+# ============== EMAIL UTILITY ==============
+
+def send_email(to_email, subject, body, html_body=None):
+    """Send an email via SMTP"""
+    try:
+        if SMTP_SERVER == 'localhost' or not SMTP_USERNAME:
+            print(f"[EMAIL] To: {to_email}, Subject: {subject}")
+            print(f"[EMAIL BODY] {body[:200]}")
+            return True
+        
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = subject
+        msg['From'] = SMTP_FROM_EMAIL
+        msg['To'] = to_email
+        
+        # Attach plain text and HTML versions
+        msg.attach(MIMEText(body, 'plain'))
+        if html_body:
+            msg.attach(MIMEText(html_body, 'html'))
+        
+        # Send email
+        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
+            if SMTP_USE_TLS:
+                server.starttls()
+            if SMTP_USERNAME and SMTP_PASSWORD:
+                server.login(SMTP_USERNAME, SMTP_PASSWORD)
+            server.send_message(msg)
+        
+        print(f"[EMAIL SENT] To: {to_email}, Subject: {subject}")
+        return True
+    except Exception as e:
+        print(f"[EMAIL ERROR] Failed to send email to {to_email}: {str(e)}")
+        return False
+
 # ============== FLASK WEB SERVER ==============
 
 app = Flask(__name__)
+
+@app.route('/images/<path:filename>')
+def serve_image(filename):
+    return send_from_directory('/home/mark/mesh-gateway/images', filename)
+
+# -----------------------------
+# TILE PROXY + CACHE
+# -----------------------------
+TILE_CACHE_DIR = '/home/mark/mesh-gateway/tile_cache'
+TILE_CACHE_DAYS = 30
+TILE_SOURCES = {
+    'osm':    'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    'linz50': f'https://tiles-a.data-cdn.linz.govt.nz/services;key={{LINZ_KEY}}/tiles/v4/layer=50767/EPSG:3857/{{z}}/{{x}}/{{y}}.png',
+    'linz250':f'https://tiles-a.data-cdn.linz.govt.nz/services;key={{LINZ_KEY}}/tiles/v4/layer=50798/EPSG:3857/{{z}}/{{x}}/{{y}}.png',
+}
+
+@app.route('/tile_proxy/<source>/<int:z>/<int:x>/<int:y>.png')
+def tile_proxy(source, z, x, y):
+    import time
+    if source not in TILE_SOURCES:
+        return 'Unknown tile source', 404
+    cache_path = os.path.join(TILE_CACHE_DIR, source, str(z), str(x), f'{y}.png')
+
+    # Always serve from cache if it exists — no network call needed.
+    # Cached tiles are served regardless of age so the map works offline
+    # and without any latency from upstream checks.
+    if os.path.exists(cache_path):
+        return send_from_directory(os.path.dirname(cache_path), f'{y}.png',
+                                   mimetype='image/png')
+
+    # Tile not in cache — fetch from upstream and store it.
+    LINZ_KEY = 'ccb79984b9d846849bc57dc958ccf776'
+    url = TILE_SOURCES[source].format(z=z, x=x, y=y, LINZ_KEY=LINZ_KEY)
+    try:
+        resp = req_lib.get(url, timeout=15, headers={
+            'User-Agent': 'TrapNetworkGateway/1.0 tile-cache-proxy'
+        })
+        if resp.status_code != 200:
+            app.logger.warning(f'Tile upstream {resp.status_code}: {url}')
+            return f'Upstream error {resp.status_code}', resp.status_code
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        with open(cache_path, 'wb') as f:
+            f.write(resp.content)
+        return send_from_directory(os.path.dirname(cache_path), f'{y}.png',
+                                   mimetype='image/png')
+    except Exception as e:
+        app.logger.error(f'Tile proxy error {source}/{z}/{x}/{y}: {e}')
+        # If upstream fails and we have no cache, return a transparent tile
+        # so the map doesn't show broken image icons
+        return b'', 204
+
+
+@app.after_request
+def add_ngrok_header(response):
+    response.headers['ngrok-skip-browser-warning'] = 'true'
+    return response
 app.config['SECRET_KEY'] = 'your-secret-key-change-this-in-production'
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 socketio = SocketIO(app, cors_allowed_origins="*")
@@ -272,38 +619,331 @@ def admin_required(f):
         row = c.fetchone()
         conn.close()
         
-        if not row or row[0] != 'admin':
+        # Admin means superuser or any project_admin
+        if not row or row[0] not in ['superuser', 'project_admin']:
             return jsonify({'error': 'Admin access required'}), 403
         
         return f(*args, **kwargs)
     return decorated_function
+
+def superuser_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session:
+            return redirect(url_for('login'))
+        
+        conn = sqlite3.connect('trap_network.db')
+        c = conn.cursor()
+        c.execute('SELECT role FROM users WHERE id = ?', (session['user_id'],))
+        row = c.fetchone()
+        conn.close()
+        
+        if not row or row[0] != 'superuser':
+            return jsonify({'error': 'Superuser access required'}), 403
+        
+        return f(*args, **kwargs)
+    return decorated_function
+
+def project_admin_required(project_id=None):
+    """Decorator to check if user is admin of a specific project"""
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            if 'user_id' not in session:
+                return redirect(url_for('login'))
+            
+            conn = sqlite3.connect('trap_network.db')
+            c = conn.cursor()
+            c.execute('SELECT role FROM users WHERE id = ?', (session['user_id'],))
+            row = c.fetchone()
+            
+            # Superuser can access any project
+            if row and row[0] == 'superuser':
+                conn.close()
+                return f(*args, **kwargs)
+            
+            # Check if user is project_admin of the specified project
+            if project_id:
+                c.execute('''
+                    SELECT id FROM project_admins 
+                    WHERE project_id = ? AND user_id = ?
+                ''', (project_id, session['user_id']))
+                if c.fetchone():
+                    conn.close()
+                    return f(*args, **kwargs)
+            
+            conn.close()
+            return jsonify({'error': 'Project admin access required'}), 403
+        return decorated_function
+    return decorator
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
         username = request.form.get('username')
         password = request.form.get('password')
-        
+        now = int(datetime.now().timestamp())
+
         conn = sqlite3.connect('trap_network.db')
         c = conn.cursor()
-        c.execute('SELECT id, password_hash, role FROM users WHERE username = ?', (username,))
+        c.execute('''SELECT id, password_hash, role, status, failed_login_attempts,
+                            suspended_until, email_verified
+                     FROM users WHERE username = ?''', (username,))
         row = c.fetchone()
+
+        if not row:
+            conn.close()
+            return render_template('login.html', error='Invalid credentials')
+
+        user_id, pw_hash, role, status, failed_attempts, suspended_until, email_verified = row
+
+        # Check suspension
+        if status == 'suspended':
+            if suspended_until and now < suspended_until:
+                remaining = (suspended_until - now) // 60
+                conn.close()
+                return render_template('login.html',
+                    error=f'Account suspended. Try again in {remaining} minute(s).')
+            else:
+                # Suspension expired — lift it
+                c.execute('''UPDATE users SET status = 'active', failed_login_attempts = 0,
+                             suspended_until = NULL WHERE id = ?''', (user_id,))
+                conn.commit()
+                status = 'active'
+
+        # Check other blocking statuses
+        if status == 'pending':
+            conn.close()
+            return render_template('login.html',
+                error='Please verify your email address before logging in.')
+        if status == 'unverified':
+            conn.close()
+            return render_template('login.html',
+                error='Your account is awaiting admin approval.')
+        if status == 'rejected':
+            conn.close()
+            return render_template('login.html',
+                error='Your account request was not approved. Please contact the project admin.')
+        if status == 'disabled':
+            conn.close()
+            return render_template('login.html',
+                error='Your account has been disabled. Please contact the project admin.')
+
+        # Check password
+        if not check_password_hash(pw_hash, password):
+            failed_attempts = (failed_attempts or 0) + 1
+            if failed_attempts >= MAX_FAILED_LOGINS:
+                c.execute('''UPDATE users SET failed_login_attempts = ?,
+                             last_failed_login = ?, status = 'suspended',
+                             suspended_until = ?
+                             WHERE id = ?''',
+                          (failed_attempts, now, now + SUSPEND_DURATION_SECONDS, user_id))
+                conn.commit()
+                conn.close()
+                return render_template('login.html',
+                    error=f'Too many failed attempts. Account suspended for {SUSPEND_DURATION_SECONDS // 60} minutes.')
+            else:
+                c.execute('''UPDATE users SET failed_login_attempts = ?,
+                             last_failed_login = ? WHERE id = ?''',
+                          (failed_attempts, now, user_id))
+                conn.commit()
+                conn.close()
+                remaining = MAX_FAILED_LOGINS - failed_attempts
+                return render_template('login.html',
+                    error=f'Invalid credentials. {remaining} attempt(s) remaining.')
+
+        # Successful login — reset failed attempts
+        c.execute('''UPDATE users SET failed_login_attempts = 0,
+                     last_failed_login = NULL WHERE id = ?''', (user_id,))
+        conn.commit()
         conn.close()
-        
-        if row and check_password_hash(row[1], password):
-            session['user_id'] = row[0]
-            session['username'] = username
-            session['role'] = row[2]
-            return redirect(url_for('index'))
-        
-        return render_template('login.html', error='Invalid credentials')
-    
+
+        session['user_id'] = user_id
+        session['username'] = username
+        session['role'] = role
+        return redirect(url_for('index'))
+
     return render_template('login.html')
 
 @app.route('/logout')
 def logout():
     session.clear()
     return redirect(url_for('login'))
+
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip()
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '')
+        confirm = request.form.get('confirm_password', '')
+
+        # Basic validation
+        if not username or not email or not password:
+            return render_template('register.html', error='All fields are required.')
+        if len(username) < 3:
+            return render_template('register.html', error='Username must be at least 3 characters.')
+        if len(password) < 8:
+            return render_template('register.html', error='Password must be at least 8 characters.')
+        if password != confirm:
+            return render_template('register.html', error='Passwords do not match.')
+        if '@' not in email:
+            return render_template('register.html', error='Please enter a valid email address.')
+
+        import secrets
+        token = secrets.token_urlsafe(32)
+        now = int(datetime.now().timestamp())
+
+        conn = sqlite3.connect('trap_network.db')
+        c = conn.cursor()
+        # Check for existing username or email
+        c.execute('SELECT id FROM users WHERE username = ?', (username,))
+        if c.fetchone():
+            conn.close()
+            return render_template('register.html', error='Username already taken.')
+        c.execute('SELECT id FROM users WHERE email = ?', (email,))
+        if c.fetchone():
+            conn.close()
+            return render_template('register.html', error='Email address already registered.')
+
+        try:
+            c.execute('''
+                INSERT INTO users (username, password_hash, role, email, email_verified,
+                                   verification_token, status, failed_login_attempts, created_date)
+                VALUES (?, ?, 'user', ?, 0, ?, 'pending', 0, ?)
+            ''', (username, generate_password_hash(password), email, token, now))
+            conn.commit()
+        except sqlite3.IntegrityError as e:
+            conn.close()
+            return render_template('register.html', error='Registration failed. Please try again.')
+        conn.close()
+
+        # Send verification email
+        verify_url = f"{BASE_URL}/verify-email/{token}"
+        send_email(
+            to_email=email,
+            subject='Trap Network — Verify your email address',
+            body=f"Hi {username},\n\nPlease verify your email by visiting:\n{verify_url}\n\nThis link does not expire.",
+            html_body=f"""
+                <p>Hi <strong>{username}</strong>,</p>
+                <p>Thanks for registering with Trap Network. Please verify your email address:</p>
+                <p><a href="{verify_url}" style="background:#27ae60;color:white;padding:10px 20px;
+                    border-radius:6px;text-decoration:none;display:inline-block;">
+                    Verify Email Address
+                </a></p>
+                <p>If the button doesn't work, copy this link:<br>{verify_url}</p>
+            """
+        )
+
+        return render_template('register.html',
+            success='Registration successful! Please check your email to verify your address.')
+
+    return render_template('register.html')
+
+
+@app.route('/verify-email/<token>')
+def verify_email(token):
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    c.execute('SELECT id, username, email, status FROM users WHERE verification_token = ?', (token,))
+    row = c.fetchone()
+
+    if not row:
+        conn.close()
+        return render_template('login.html', error='Invalid or expired verification link.')
+
+    user_id, username, email, status = row
+
+    if status != 'pending':
+        conn.close()
+        return render_template('login.html',
+            error='This link has already been used. Please log in or contact the admin.')
+
+    # Mark email verified, move to unverified (awaiting admin approval)
+    c.execute('''UPDATE users SET email_verified = 1, status = 'unverified',
+                 verification_token = NULL WHERE id = ?''', (user_id,))
+    conn.commit()
+
+    # Notify all superusers and project admins by email
+    c.execute('''SELECT email FROM users
+                 WHERE role IN ('superuser', 'project_admin')
+                 AND email IS NOT NULL AND status = 'active' ''')
+    admin_emails = [r[0] for r in c.fetchall()]
+    conn.close()
+
+    approve_url = f"{BASE_URL}/"
+    for admin_email in admin_emails:
+        send_email(
+            to_email=admin_email,
+            subject=f'Trap Network — New user awaiting approval: {username}',
+            body=f"A new user has verified their email and is awaiting approval.\n\nUsername: {username}\nEmail: {email}\n\nLog in to approve or reject: {approve_url}",
+            html_body=f"""
+                <p>A new user has verified their email and is awaiting approval.</p>
+                <table style="margin:16px 0; border-collapse:collapse;">
+                    <tr><td style="padding:4px 12px 4px 0;font-weight:600;">Username</td><td>{username}</td></tr>
+                    <tr><td style="padding:4px 12px 4px 0;font-weight:600;">Email</td><td>{email}</td></tr>
+                </table>
+                <p><a href="{approve_url}" style="background:#3498db;color:white;padding:10px 20px;
+                    border-radius:6px;text-decoration:none;display:inline-block;">
+                    Review in Admin Panel
+                </a></p>
+            """
+        )
+
+    return render_template('login.html',
+        success='Email verified! Your account is now awaiting admin approval. You will be notified by email.')
+
+
+@app.route('/api/users/<int:user_id>/status', methods=['PUT'])
+@login_required
+def update_user_status(user_id):
+    if session.get('role') not in ('superuser', 'project_admin'):
+        return jsonify({'error': 'Unauthorised'}), 403
+    data = request.json
+    new_status = data.get('status')
+    valid_statuses = ('active', 'disabled', 'suspended', 'rejected')
+    if new_status not in valid_statuses:
+        return jsonify({'error': f'Invalid status. Must be one of: {", ".join(valid_statuses)}'}), 400
+
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    c.execute('SELECT username, email, status FROM users WHERE id = ?', (user_id,))
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        return jsonify({'error': 'User not found'}), 404
+
+    username, email, old_status = row
+    now = int(datetime.now().timestamp())
+    suspended_until = now + SUSPEND_DURATION_SECONDS if new_status == 'suspended' else None
+
+    c.execute('''UPDATE users SET status = ?, suspended_until = ?
+                 WHERE id = ?''', (new_status, suspended_until, user_id))
+    conn.commit()
+    conn.close()
+
+    # Notify user by email
+    if email:
+        messages = {
+            'active': ('Trap Network — Account approved',
+                       f'Hi {username},\n\nYour account has been approved. You can now log in at {BASE_URL}/login',
+                       f'<p>Hi <strong>{username}</strong>,</p><p>Your account has been approved. <a href="{BASE_URL}/login">Log in here</a>.</p>'),
+            'rejected': ('Trap Network — Account request declined',
+                         f'Hi {username},\n\nUnfortunately your account request was not approved. Please contact the project admin if you believe this is an error.',
+                         f'<p>Hi <strong>{username}</strong>,</p><p>Unfortunately your account request was not approved. Please contact the project admin if you believe this is an error.</p>'),
+            'disabled': ('Trap Network — Account disabled',
+                         f'Hi {username},\n\nYour account has been disabled. Please contact the project admin.',
+                         f'<p>Hi <strong>{username}</strong>,</p><p>Your account has been disabled. Please contact the project admin.</p>'),
+            'suspended': ('Trap Network — Account suspended',
+                          f'Hi {username},\n\nYour account has been temporarily suspended. Please try again later.',
+                          f'<p>Hi <strong>{username}</strong>,</p><p>Your account has been temporarily suspended. Please try again later.</p>'),
+        }
+        subj, body, html = messages[new_status]
+        send_email(email, subj, body, html)
+
+    return jsonify({'status': 'ok', 'new_status': new_status})
+
 
 def sync_meshtastic_nodes():
     global mesh_interface
@@ -554,19 +1194,19 @@ def parse_gpx(filepath):
 
         # ✅ Correct namespace-safe name extraction
         name_elem = wpt.find('gpx:name', ns)
-
         name = None
         if name_elem is not None and name_elem.text:
             name = name_elem.text.strip()
-
         # fallback only if truly missing
         if not name:
             name = f"WPT_{lat:.6f}_{lon:.6f}"
-
+        desc_elem = wpt.find('gpx:desc', ns)
+        description = desc_elem.text.strip() if desc_elem is not None and desc_elem.text else None
         waypoints.append({
             'name': name,
             'latitude': lat,
-            'longitude': lon
+            'longitude': lon,
+            'description': description
         })
 
     return waypoints
@@ -642,7 +1282,7 @@ def import_csv_events(filepath):
             raw_time = row.get('Kill Time (Pacific/Auckland)')
 
             ##event_type = row.get('Kill Type', 'KILL').strip()
-            event_type = 'kill'
+            event_type = 'strike'
 
             temp = row.get('Temperature')
 
@@ -722,7 +1362,7 @@ def get_nodes():
     sort_column = request.args.get('sort_column', 'name')
     sort_dir = request.args.get('sort_dir', 'asc')
     # Whitelist sortable columns to prevent SQL injection
-    allowed_sort_columns = {'name', 'group_name', 'current_state', 'last_seen', 'last_synced', 'source'}
+    allowed_sort_columns = {'name', 'group_name', 'current_state', 'last_seen', 'last_synced', 'source', 'total_strikes', 'last_strike'}
     if sort_column not in allowed_sort_columns:
         sort_column = 'name'
     if sort_dir not in ('asc', 'desc'):
@@ -771,15 +1411,15 @@ def get_nodes():
         SELECT node_id, name, latitude, longitude,
                COALESCE(last_seen, last_synced) as last_seen,
                battery_level, current_state, source, group_name, long_name,
-               total_kills, last_synced
+               total_strikes, last_synced,
+               (SELECT MAX(event_time) FROM trap_events te
+                WHERE te.trap_name = nodes.name AND te.event_type = 'strike') as last_strike
         FROM nodes
         WHERE {where_sql}
         ORDER BY {sort_column} {sort_dir}
         LIMIT ? OFFSET ?
     '''
-
     c.execute(query, (*params, page_size, offset))
-
     nodes = [
         {
             'node_id': row[0],
@@ -792,8 +1432,9 @@ def get_nodes():
             'source': row[7],
             'group_name': row[8],
             'long_name': row[9],
-            'total_kills': row[10],
-            'last_synced': row[11]
+            'total_strikes': row[10],
+            'last_synced': row[11],
+            'last_strike': row[12]
         }
         for row in c.fetchall()
     ]
@@ -817,7 +1458,7 @@ def get_nodes_map():
         SELECT node_id, name, latitude, longitude,
                COALESCE(last_seen, last_synced) as last_seen,
                battery_level, current_state, source,
-               group_name, long_name, total_kills, last_synced
+               group_name, long_name, total_strikes, last_synced
         FROM nodes
         ORDER BY name
     ''')
@@ -833,7 +1474,7 @@ def get_nodes_map():
             'source': row[7],
             'group_name': row[8],
             'long_name': row[9],
-            'total_kills': row[10],
+            'total_strikes': row[10],
             'last_synced': row[11]
         }
         for row in c.fetchall()
@@ -852,7 +1493,7 @@ def get_dashboard_stats():
     # -------------------------
     range_param = request.args.get('range', '24h')
     group_param = request.args.get('group', 'all')
-    event_types_param = request.args.get('event_types', 'kill')
+    event_types_param = request.args.get('event_types', 'strike')
 
     event_types = [
         e.strip()
@@ -861,7 +1502,7 @@ def get_dashboard_stats():
     ]
     page = int(request.args.get('page', 1))
     page_size = int(request.args.get('page_size', 25))
-    event_types_param = request.args.get('event_types', 'kill')
+    event_types_param = request.args.get('event_types', 'strike')
 
     event_types = [
         e.strip()
@@ -1106,7 +1747,7 @@ def upload_gpx():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/analyse_gpx', methods=['POST'])
-@login_required
+@admin_required
 def analyse_gpx():
     """Phase 1 — parse GPX and return analysis report without writing to DB."""
     if 'file' not in request.files:
@@ -1147,10 +1788,10 @@ def analyse_gpx():
         matched_node_ids = set()
 
         for wpt in waypoints:
-            name = wpt['name']
-            lat  = wpt['latitude']
-            lon  = wpt['longitude']
-
+            name            = wpt['name']
+            lat             = wpt['latitude']
+            lon             = wpt['longitude']
+            wpt_description = wpt.get('description')
             if not is_valid_trap_name(name):
                 skipped.append({'name': name, 'lat': lat, 'lon': lon})
                 continue
@@ -1171,6 +1812,7 @@ def analyse_gpx():
                     'new_lon':       lon,
                     'distance_m':    round(dist, 1),
                     'group_name':    node['group_name'],
+                    'description':   wpt_description,
                 })
                 continue
 
@@ -1195,14 +1837,17 @@ def analyse_gpx():
                     'lon':           lon,
                     'distance_m':    round(closest_dist, 1),
                     'group_name':    closest['group_name'],
+                    'description':   wpt_description,
                 })
+                
                 continue
 
             # 3. No match — new trap
             new_traps.append({
-                'gpx_name':  name,
-                'lat':       lat,
-                'lon':       lon,
+                'gpx_name':    name,
+                'lat':         lat,
+                'lon':         lon,
+                'description': wpt_description,
             })
 
         # 4. Existing nodes not found in GPX
@@ -1231,7 +1876,7 @@ def analyse_gpx():
 
 
 @app.route('/api/import_gpx_confirmed', methods=['POST'])
-@login_required
+@admin_required
 def import_gpx_confirmed():
     """Phase 2 — commit admin-approved GPX import decisions to DB."""
     try:
@@ -1257,9 +1902,10 @@ def import_gpx_confirmed():
         # Update locations
         for item in to_update:
             cursor.execute("""
-                UPDATE nodes SET latitude = ?, longitude = ?, source = 'gpx'
+                UPDATE nodes SET latitude = ?, longitude = ?, source = 'gpx',
+                description = COALESCE(?, description)
                 WHERE node_id = ?
-            """, (item['new_lat'], item['new_lon'], item['node_id']))
+            """, (item['new_lat'], item['new_lon'], item.get('description'), item['node_id']))
             updated_count += 1
 
         # Add new traps
@@ -1268,10 +1914,10 @@ def import_gpx_confirmed():
             trap_type = item.get('trap_type', 'Good Nature A24')
             cursor.execute("""
                 INSERT OR IGNORE INTO nodes
-                    (node_id, name, latitude, longitude, group_name, trap_type, source, alert_enabled)
-                VALUES (?, ?, ?, ?, ?, ?, 'gpx', 1)
+                    (node_id, name, latitude, longitude, group_name, trap_type, source, alert_enabled, description)
+                VALUES (?, ?, ?, ?, ?, ?, 'gpx', 1, ?)
             """, (node_id, item['gpx_name'], item['lat'], item['lon'],
-                  item.get('group_name', group_name), trap_type))
+                  item.get('group_name', group_name), trap_type, item.get('description')))
             added_count += 1
 
         # Add co-located traps (admin chose to add as new)
@@ -1280,10 +1926,10 @@ def import_gpx_confirmed():
             trap_type = item.get('trap_type', 'Good Nature A24')
             cursor.execute("""
                 INSERT OR IGNORE INTO nodes
-                    (node_id, name, latitude, longitude, group_name, trap_type, source, alert_enabled)
-                VALUES (?, ?, ?, ?, ?, ?, 'gpx', 1)
+                    (node_id, name, latitude, longitude, group_name, trap_type, source, alert_enabled, description)
+                VALUES (?, ?, ?, ?, ?, ?, 'gpx', 1, ?)
             """, (node_id, item['gpx_name'], item['lat'], item['lon'],
-                  item.get('group_name', group_name), trap_type))
+                  item.get('group_name', group_name), trap_type, item.get('description')))
             added_count += 1
 
         db.commit()
@@ -1330,7 +1976,7 @@ def get_event_types():
 
 
 @app.route('/api/upload_field_events_csv', methods=['POST'])
-@login_required
+@admin_required
 def upload_field_events_csv():
     """Import trap_events from field trip CSV file.
     
@@ -1352,7 +1998,7 @@ def upload_field_events_csv():
         filepath = os.path.join('/tmp', secure_filename(file.filename))
         file.save(filepath)
 
-        db = sqlite3.connect('/home/mark/trap_network.db')
+        db = sqlite3.connect('trap_network.db')
         db.row_factory = sqlite3.Row
         cursor = db.cursor()
 
@@ -1450,28 +2096,64 @@ def upload_field_events_csv():
             }), 200
 
 
-        # Insert all valid rows (skipping unmatched if not confirmed)
+now = int(datetime.now().timestamp())
+        updated = 0
+
+        # Insert or update valid rows — unmatched traps are always skipped
         for row_data in valid_rows:
-            if not confirm and row_data[0] in unmatched_traps:
+            trap_name, group_name, event_time = row_data[0], row_data[1], row_data[2]
+
+            # Skip unmatched traps entirely — never import events for non-existent traps
+            if trap_name in unmatched_traps:
                 skipped += 1
                 continue
+
+            event_type = row_data[3]
+
+            # Check for duplicate: same trap_name + event_time + event_type
             cursor.execute("""
-                INSERT INTO trap_events (
-                    trap_name, group_name, event_time, event_type,
-                    battery_level, notes, chirp_status, gas_status,
-                    lure_status, recorded_hits, serviced_by,
-                    wildlife_observations, trap_gn_notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, row_data)
-            imported += 1
+                SELECT id FROM trap_events
+                WHERE trap_name = ? AND event_time = ? AND event_type = ?
+            """, (trap_name, event_time, event_type))
+            existing = cursor.fetchone()
+
+            if existing:
+                # Update existing record with any changed fields
+                cursor.execute("""
+                    UPDATE trap_events SET
+                        group_name = ?, battery_level = ?, notes = ?,
+                        chirp_status = ?, gas_status = ?, lure_status = ?,
+                        recorded_hits = ?, serviced_by = ?,
+                        wildlife_observations = ?, trap_gn_notes = ?,
+                        import_date = ?
+                    WHERE id = ?
+                """, (
+                    group_name, row_data[4], row_data[5],
+                    row_data[6], row_data[7], row_data[8],
+                    row_data[9], row_data[10],
+                    row_data[11], row_data[12],
+                    now, existing['id']
+                ))
+                updated += 1
+            else:
+                # New event — insert
+                cursor.execute("""
+                    INSERT INTO trap_events (
+                        trap_name, group_name, event_time, event_type,
+                        battery_level, notes, chirp_status, gas_status,
+                        lure_status, recorded_hits, serviced_by,
+                        wildlife_observations, trap_gn_notes, import_date
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (*row_data, now))
+                imported += 1
 
         db.commit()
         db.close()
         os.remove(filepath)
 
-        msg = f"Imported {imported} events."
+        msg = f"Imported {imported} new events, {updated} existing events updated."
         if skipped:
-            msg += f" {skipped} rows skipped (unmatched trap names)."
+            msg += f" {skipped} rows skipped (trap not in database)."
         if errors:
             msg += f" Parse errors: {len(errors)}."
 
@@ -1479,39 +2161,28 @@ def upload_field_events_csv():
             'status': 'ok',
             'message': msg,
             'imported': imported,
+            'updated': updated,
             'skipped': skipped,
             'errors': errors[:10]
-        })
-
-        db.commit()
-        db.close()
-        os.remove(filepath)
-
-        msg = f"Imported {imported} events."
-        if skipped:
-            msg += f" {skipped} rows skipped."
-        if errors:
-            msg += f" First issue: {errors[0]}"
-
-        return jsonify({
-            'status': 'ok',
-            'message': msg,
-            'imported': imported,
-            'skipped': skipped,
-            'errors': errors[:10]  # return up to 10 errors for display
         })
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/upload_gn_summary_csv', methods=['POST'])
-@login_required
+@admin_required
 def upload_gn_summary_csv():
     """Import Good Nature Summary CSV (last 12 months export).
 
     Normalises headers by stripping bracketed suffixes e.g. '(Pacific/Auckland)'.
     If trap name matches nodes.name  -> UPDATE selected fields (not lat/lon).
     If trap name is new              -> INSERT new node row.
+
+    The CSV's 'Total Kills' column is the Good Nature device's own self-reported
+    lifetime activation count. It is written directly into nodes.total_strikes —
+    total_strikes is the canonical activation count across the app (it replaced
+    the old total_kills column) and is not exclusively derived from Meshtastic
+    telemetry or local trap_events.
 
     Expected columns (case-insensitive, bracketed suffixes ignored):
         Group Name, Trap Name, Total Kills, Last Synced,
@@ -1633,6 +2304,8 @@ def upload_gn_summary_csv():
 
                 group_name   = get_col(row, 'group name')
                 ensure_group(group_name)
+                # 'Total Kills' is the GN device's own self-reported lifetime
+                # activation count — this becomes nodes.total_strikes directly.
                 total_kills  = safe_int(get_col(row, 'total kills'))
                 last_synced  = parse_gn_date(get_col(row, 'last synced'))
                 op_rate      = safe_real(get_col(row, 'operating rate last 12 months'))
@@ -1653,7 +2326,7 @@ def upload_gn_summary_csv():
                     cursor.execute("""
                         UPDATE nodes SET
                             group_name          = ?,
-                            total_kills         = ?,
+                            total_strikes       = ?,
                             last_synced         = ?,
                             operating_rate      = ?,
                             remaining_strikes   = ?,
@@ -1664,7 +2337,7 @@ def upload_gn_summary_csv():
                             source              = 'gn_summary'
                         WHERE name = ?
                     """, (
-                        group_name, total_kills, last_synced, op_rate,
+                        group_name, total_strikes, last_synced, op_rate,
                         rem_strikes, co2_date, rem_paste, paste_date,
                         project_id, existing_db_name
                     ))
@@ -1677,7 +2350,7 @@ def upload_gn_summary_csv():
                         INSERT INTO nodes (
                             node_id, name, latitude, longitude,
                             group_name, trap_type, alert_enabled, source,
-                            total_kills, last_synced, operating_rate,
+                            total_strikes, last_synced, operating_rate,
                             remaining_strikes, date_co2_replaced,
                             remaining_paste, date_paste_replaced,
                             project_id
@@ -1685,26 +2358,21 @@ def upload_gn_summary_csv():
                     """, (
                         node_id, trap_name, lat, lon,
                         group_name, 'Good Nature A24',
-                        total_kills, last_synced, op_rate,
+                        total_strikes, last_synced, op_rate,
                         rem_strikes, co2_date, rem_paste, paste_date,
                         project_id
                     ))
                     inserted += 1
 
-        # Recalculate total_kills from trap_events to keep consistent with kill imports
-        db.execute('''
-            UPDATE nodes
-            SET total_kills = (
-                SELECT COUNT(*)
-                FROM trap_events te
-                WHERE te.trap_name = nodes.name
-                  AND te.event_type = 'kill'
-            )
-        ''')
+        # total_strikes was set directly above from the GN device's own reported
+        # lifetime count (the CSV's "Total Kills" column). It is intentionally
+        # NOT recalculated from trap_events here, since this import never touches
+        # trap_events — recalculating would discard the device's authoritative
+        # figure and replace it with 0 for any trap with no local event history.
         db.commit()
         db.close()
         os.remove(filepath)
-
+       
         msg = f"Done. {updated} traps updated, {inserted} new traps added."
 
         if skipped:
@@ -1823,7 +2491,7 @@ def export_field_events_csv():
 
 
 @app.route('/api/delete_nodes', methods=['POST'])
-@login_required
+@admin_required
 def delete_nodes():
     """Delete multiple nodes"""
     node_ids = request.json.get('node_ids', [])
@@ -1831,19 +2499,33 @@ def delete_nodes():
     conn = sqlite3.connect('trap_network.db')
     c = conn.cursor()
     
+    affected_names = set()
     for node_id in node_ids:
-        # Get the trap name before deleting the node (trap_events uses name not node_id)
+        # Get the trap name before deleting (trap_events uses name not node_id)
         c.execute('SELECT name FROM nodes WHERE node_id = ?', (node_id,))
         row = c.fetchone()
         trap_name = row[0] if row else node_id
+        affected_names.add(trap_name)
         c.execute('DELETE FROM nodes WHERE node_id = ?', (node_id,))
         c.execute('DELETE FROM telemetry WHERE node_id = ?', (node_id,))
         c.execute('DELETE FROM alerts WHERE node_id = ?', (node_id,))
         c.execute('DELETE FROM trap_events WHERE trap_name = ?', (trap_name,))
- 
+
+    # Recalculate total_strikes for any surviving nodes that share
+    # a name with a deleted node — avoids stale counts after duplicate deletion
+    for name in affected_names:
+        c.execute('''
+            UPDATE nodes
+            SET total_strikes = (
+                SELECT COUNT(*) FROM trap_events te
+                WHERE te.trap_name = nodes.name
+                AND te.event_type = 'strike'
+            )
+            WHERE name = ?
+        ''', (name,))
+
     conn.commit()
     conn.close()
-    
     return jsonify({'success': True, 'deleted': len(node_ids)})
 
 @app.route('/')
@@ -1853,7 +2535,7 @@ def index():
     return render_template('dashboard.html')
 
 @app.route('/api/nodes/<path:node_id>', methods=['PUT'])
-@login_required
+@admin_required
 def update_node(node_id):
     data = request.json
 
@@ -2035,16 +2717,15 @@ def get_trap_events(trap_name):
 
     c.execute('''
         SELECT trap_name, group_name, event_time, event_type,
-               temperature, accel_x, accel_y, accel_z, magnitude, battery_level,chirp_status, gas_status, lure_status
+               temperature, accel_x, accel_y, accel_z, magnitude, battery_level,
+               chirp_status, gas_status, lure_status, serviced_by
         FROM trap_events
         WHERE trap_name = ?
         ORDER BY event_time DESC
         LIMIT 200
     ''', (trap_name,))
-
     rows = c.fetchall()
     conn.close()
-
     return jsonify([
         {
             "trap_name": r[0],
@@ -2059,10 +2740,474 @@ def get_trap_events(trap_name):
             "battery_level": r[9],
             "chirp_status": norm(r[10]),
             "gas_status": norm(r[11]),
-            "lure_status": norm(r[12])
+            "lure_status": norm(r[12]),
+            "serviced_by": norm(r[13])
         }
         for r in rows
     ])
+
+
+@app.route('/api/node_details/<path:node_id>')
+@login_required
+def get_node_details(node_id):
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    c.execute('''
+        SELECT node_id, name, trap_type, source, last_synced, description
+        FROM nodes
+        WHERE node_id = ?
+    ''', (node_id,))
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        return jsonify({'error': 'Node not found'}), 404
+    return jsonify({
+        'node_id': row[0],
+        'name': row[1],
+        'trap_type': row[2],
+        'source': row[3],
+        'last_synced': row[4],
+        'description': row[5]
+    })
+
+@app.route('/api/trap_strikes_monthly/<trap_name>')
+@login_required
+def get_trap_strikes_monthly(trap_name):
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    c.execute('''
+        SELECT strftime('%Y-%m', datetime(event_time, 'unixepoch')) as period,
+               COUNT(*)
+        FROM trap_events
+        WHERE trap_name = ?
+        AND event_type = 'strike'
+        GROUP BY period
+        ORDER BY period
+    ''', (trap_name,))
+    rows = c.fetchall()
+    conn.close()
+    labels = []
+    values = []
+    for period, count in rows:
+        dt = datetime.strptime(period, "%Y-%m")
+        labels.append(dt.strftime("%b-%y"))
+        values.append(count)
+    return jsonify({'labels': labels, 'data': values})
+
+
+@app.route('/api/analyse_seed_csv', methods=['POST'])
+@login_required
+def analyse_seed_csv():
+    """Phase 1 — parse Seed Collection CSV and return the distinct
+    MonitoringPlace values found, without writing to DB."""
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file provided'}), 400
+    file = request.files['file']
+    if file.filename == '':
+        return jsonify({'error': 'Empty filename'}), 400
+    try:
+        filepath = os.path.join('/tmp', secure_filename(file.filename))
+        file.save(filepath)
+
+        import re as _re
+
+        def normalise_header(h):
+            h = _re.sub(r'\(.*?\)', '', h)
+            return ' '.join(h.lower().split())
+
+        with open(filepath, newline='', encoding='utf-8-sig') as f:
+            sample = f.read(2048)
+            f.seek(0)
+            try:
+                dialect = csv.Sniffer().sniff(sample)
+            except csv.Error:
+                dialect = csv.excel
+            reader = csv.DictReader(f, dialect=dialect)
+            raw_headers = reader.fieldnames or []
+            header_map = {normalise_header(h): h for h in raw_headers}
+            place_col = header_map.get('monitoringplace') or header_map.get('monitoring place')
+            if not place_col:
+                os.remove(filepath)
+                return jsonify({'error': "CSV is missing a 'MonitoringPlace' column"}), 400
+
+            place_counts = {}
+            for row in reader:
+                place = (row.get(place_col) or '').strip()
+                if not place:
+                    continue
+                place_counts[place] = place_counts.get(place, 0) + 1
+
+        os.remove(filepath)
+        places = [{'name': name, 'row_count': count} for name, count in sorted(place_counts.items())]
+        return jsonify({'places': places})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/import_seed_csv', methods=['POST'])
+@login_required
+def import_seed_csv():
+    """Phase 2 — re-parse the Seed Collection CSV, filter to the chosen
+    MonitoringPlace, and replace all existing seed_collection rows with it."""
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file provided'}), 400
+    file = request.files['file']
+    monitoring_place = (request.form.get('monitoring_place') or '').strip()
+    if file.filename == '':
+        return jsonify({'error': 'Empty filename'}), 400
+    if not monitoring_place:
+        return jsonify({'error': 'No monitoring place selected'}), 400
+
+    try:
+        filepath = os.path.join('/tmp', secure_filename(file.filename))
+        file.save(filepath)
+
+        import re as _re
+
+        def normalise_header(h):
+            h = _re.sub(r'\(.*?\)', '', h)
+            return ' '.join(h.lower().split())
+
+        def parse_seed_date(raw):
+            if not raw:
+                return None
+            raw = str(raw).strip()
+            for fmt in ('%d/%m/%Y', '%Y-%m-%d', '%d-%m-%Y'):
+                try:
+                    return int(datetime.strptime(raw, fmt).timestamp())
+                except ValueError:
+                    continue
+            return None
+
+        def safe_int(v):
+            try:
+                return int(float(v)) if v not in (None, '') else None
+            except (ValueError, TypeError):
+                return None
+
+        rows_to_insert = []
+        # Bound imports to the project's own event timeline — only seed
+        # collection rows falling between the first and last recorded
+        # trap event are imported. If there are no events yet, no bound
+        # is applied.
+        conn = sqlite3.connect('trap_network.db')
+        c = conn.cursor()
+        c.execute('SELECT MIN(event_time), MAX(event_time) FROM trap_events')
+        event_min, event_max = c.fetchone()
+        conn.close()
+
+        rows_to_insert = []
+        skipped_out_of_range = 0
+        with open(filepath, newline='', encoding='utf-8-sig') as f:
+            sample = f.read(2048)
+            f.seek(0)
+            try:
+                dialect = csv.Sniffer().sniff(sample)
+            except csv.Error:
+                dialect = csv.excel
+            reader = csv.DictReader(f, dialect=dialect)
+            raw_headers = reader.fieldnames or []
+            header_map = {normalise_header(h): h for h in raw_headers}
+            def get_col(row, key):
+                original = header_map.get(key)
+                return row.get(original) if original else None
+            for row in reader:
+                place = (get_col(row, 'monitoringplace') or get_col(row, 'monitoring place') or '').strip()
+                if place.lower() != monitoring_place.lower():
+                    continue
+                date_collected = parse_seed_date(get_col(row, 'datecollected') or get_col(row, 'date collected'))
+                if event_min is not None and date_collected is not None:
+                    if date_collected < event_min or date_collected > event_max:
+                        skipped_out_of_range += 1
+                        continue
+                species_name = (get_col(row, 'speciesname') or get_col(row, 'species name') or '').strip()
+                average = safe_int(get_col(row, 'average'))
+                cumsum_year = safe_int(get_col(row, 'cumsum_year') or get_col(row, 'cumsum year'))
+                rows_to_insert.append((place, date_collected, species_name, average, cumsum_year))
+        os.remove(filepath)
+        if not rows_to_insert:
+            msg = f"No rows found for monitoring place '{monitoring_place}'"
+            if skipped_out_of_range:
+                msg += f" within the project's event timeline ({skipped_out_of_range} row(s) fell outside it)"
+            return jsonify({'error': msg}), 400
+        conn = sqlite3.connect('trap_network.db')
+        c = conn.cursor()
+        # Only one monitoring place is stored at a time
+        c.execute('DELETE FROM seed_collection')
+        c.executemany('''
+            INSERT INTO seed_collection (monitoring_place, date_collected, species_name, average, cumsum_year)
+            VALUES (?, ?, ?, ?, ?)
+        ''', rows_to_insert)
+        conn.commit()
+        conn.close()
+        msg = f"Imported {len(rows_to_insert)} rows for '{monitoring_place}'."
+        if skipped_out_of_range:
+            msg += f" Skipped {skipped_out_of_range} row(s) outside the project's event timeline."
+        return jsonify({
+            'status': 'ok',
+            'message': msg,
+            'monitoring_place': monitoring_place,
+            'imported': len(rows_to_insert),
+            'skipped_out_of_range': skipped_out_of_range
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/analytics/seed_data_monthly')
+@login_required
+def analytics_seed_data_monthly():
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    from_ts = request.args.get('from_ts', None)
+    to_ts = request.args.get('to_ts', None)
+    range_param = request.args.get('range', 'all')
+    now = int(datetime.now().timestamp())
+    if range_param == 'custom' and from_ts and to_ts:
+        start_time = int(from_ts)
+        end_time = int(to_ts)
+    elif range_param == 'all':
+        start_time = 0
+        end_time = now
+    elif range_param.endswith('m'):
+        start_time = now - (int(range_param[:-1]) * 30 * 86400)
+        end_time = now
+    elif range_param.endswith('y'):
+        start_time = now - (int(range_param[:-1]) * 365 * 86400)
+        end_time = now
+    else:
+        start_time = 0
+        end_time = now
+    # Get all distinct species in the imported dataset, excluding aggregate
+    # totals (e.g. "All Beech") which are sums of individual species already
+    # present — including them would double-count.
+    c.execute("SELECT DISTINCT species_name FROM seed_collection ORDER BY species_name")
+    all_species = [r[0] for r in c.fetchall() if r[0] and not r[0].strip().lower().startswith('all ')]
+
+    c.execute('''
+        SELECT strftime('%Y-%m', datetime(date_collected, 'unixepoch')) as period,
+               species_name, SUM(average)
+        FROM seed_collection
+        WHERE date_collected >= ? AND date_collected <= ?
+        AND species_name IS NOT NULL AND species_name != ''
+        AND LOWER(species_name) NOT LIKE 'all %'
+        GROUP BY period, species_name
+        ORDER BY period
+    ''', (start_time, end_time))
+
+    rows = c.fetchall()
+    c.execute('SELECT DISTINCT monitoring_place FROM seed_collection LIMIT 1')
+    place_row = c.fetchone()
+    conn.close()
+
+    periods = {}
+    for period, species, total in rows:
+        if period not in periods:
+            periods[period] = {s: 0 for s in all_species}
+        periods[period][species] = total or 0
+
+    sorted_periods = sorted(periods.keys())
+    labels = []
+    for period in sorted_periods:
+        dt = datetime.strptime(period, "%Y-%m")
+        labels.append(dt.strftime("%b-%y"))
+
+    # Build one data array per species
+    series = {}
+    for species in all_species:
+        series[species] = [periods[p].get(species, 0) for p in sorted_periods]
+
+    return jsonify({
+        'labels': labels,
+        'series': series,
+        'species': all_species,
+        'monitoring_place': place_row[0] if place_row else None
+    })
+
+@app.route('/api/analytics/gas_status_monthly')
+@login_required
+def analytics_gas_status_monthly():
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    from_ts = request.args.get('from_ts', None)
+    to_ts = request.args.get('to_ts', None)
+    range_param = request.args.get('range', 'all')
+    now = int(datetime.now().timestamp())
+    if range_param == 'custom' and from_ts and to_ts:
+        start_time = int(from_ts)
+        end_time = int(to_ts)
+    elif range_param == 'all':
+        start_time = 0
+        end_time = now
+    elif range_param.endswith('m'):
+        start_time = now - (int(range_param[:-1]) * 30 * 86400)
+        end_time = now
+    elif range_param.endswith('y'):
+        start_time = now - (int(range_param[:-1]) * 365 * 86400)
+        end_time = now
+    else:
+        start_time = 0
+        end_time = now
+
+    c.execute('''
+        SELECT strftime('%Y-%m', datetime(event_time, 'unixepoch')) as period,
+               gas_status
+        FROM trap_events
+        WHERE event_type = 'Field Data'
+        AND gas_status IS NOT NULL
+        AND gas_status != ''
+        AND event_time >= ? AND event_time <= ?
+        ORDER BY period
+    ''', (start_time, end_time))
+    rows = c.fetchall()
+    conn.close()
+
+    def categorise(raw):
+        if not raw:
+            return None
+        v = raw.strip().lower()
+        if v in ('', '-', 'n/a', 'no trap'):
+            return None
+        if v in ('full', 'lots', 'lots remaining', 'lots remaining, bottle too tight to remove'):
+            return 'Full'
+        if v in ('half', 'half remaining', 'some', 'some remaining', 'most remaining'):
+            return 'Half'
+        if v == 'low':
+            return 'Low'
+        if v in ('empty',):
+            return 'Empty'
+        if v in ('canister missing', 'canister loose', 'faulty - locked on brass holder',
+                 'gas leak, broken', 'not replaced'):
+            return 'Issue'
+        return None  # skip anything else unrecognised
+
+    periods = {}
+    for period, gas_status in rows:
+        cat = categorise(gas_status)
+        if cat is None:
+            continue
+        if period not in periods:
+            periods[period] = {'Full': 0, 'Half': 0, 'Low': 0, 'Empty': 0, 'Issue': 0}
+        periods[period][cat] += 1
+
+    labels = []
+    full = []
+    half = []
+    low = []
+    empty = []
+    issue = []
+    for period in sorted(periods.keys()):
+        dt = datetime.strptime(period, "%Y-%m")
+        labels.append(dt.strftime("%b-%y"))
+        full.append(periods[period]['Full'])
+        half.append(periods[period]['Half'])
+        low.append(periods[period]['Low'])
+        empty.append(periods[period]['Empty'])
+        issue.append(periods[period]['Issue'])
+
+    return jsonify({
+        'labels': labels,
+        'full': full,
+        'half': half,
+        'low': low,
+        'empty': empty,
+        'issue': issue
+    })
+
+
+@app.route('/api/analytics/lure_status_monthly')
+@login_required
+def analytics_lure_status_monthly():
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    from_ts = request.args.get('from_ts', None)
+    to_ts = request.args.get('to_ts', None)
+    range_param = request.args.get('range', 'all')
+    now = int(datetime.now().timestamp())
+    if range_param == 'custom' and from_ts and to_ts:
+        start_time = int(from_ts)
+        end_time = int(to_ts)
+    elif range_param == 'all':
+        start_time = 0
+        end_time = now
+    elif range_param.endswith('m'):
+        start_time = now - (int(range_param[:-1]) * 30 * 86400)
+        end_time = now
+    elif range_param.endswith('y'):
+        start_time = now - (int(range_param[:-1]) * 365 * 86400)
+        end_time = now
+    else:
+        start_time = 0
+        end_time = now
+
+    c.execute('''
+        SELECT strftime('%Y-%m', datetime(event_time, 'unixepoch')) as period,
+               lure_status
+        FROM trap_events
+        WHERE event_type = 'Field Data'
+        AND lure_status IS NOT NULL
+        AND lure_status != ''
+        AND event_time >= ? AND event_time <= ?
+        ORDER BY period
+    ''', (start_time, end_time))
+    rows = c.fetchall()
+    conn.close()
+
+    def categorise(raw):
+        if not raw:
+            return None
+        v = raw.strip().lower()
+        if v in ('', '-', 'n/a', 'no trap', 'not replaced', 'sj removed faulty trap'):
+            return None
+        if v in ('full', 'full/faulty', 'full, 10c still on'):
+            return 'Full'
+        if v in ('half', 'half remaining', 'most remaining', 'some', 'some remaining'):
+            return 'Half'
+        if v in ('low', 'little remaining'):
+            return 'Low'
+        if v == 'empty':
+            return 'Empty'
+        if any(x in v for x in ('10c', '10 cent', '10 centes')):
+            return '10c On'
+        if any(x in v for x in ('blocked', 'congested', 'mouldy', 'chewed', 'faulty - stuck')):
+            return 'Blocked'
+        return None
+
+    periods = {}
+    for period, lure_status in rows:
+        cat = categorise(lure_status)
+        if cat is None:
+            continue
+        if period not in periods:
+            periods[period] = {'Full': 0, 'Half': 0, 'Low': 0, 'Empty': 0, '10c On': 0, 'Blocked': 0}
+        periods[period][cat] += 1
+
+    labels = []
+    full = []
+    half = []
+    low = []
+    empty = []
+    ten_c = []
+    blocked = []
+    for period in sorted(periods.keys()):
+        dt = datetime.strptime(period, "%Y-%m")
+        labels.append(dt.strftime("%b-%y"))
+        full.append(periods[period]['Full'])
+        half.append(periods[period]['Half'])
+        low.append(periods[period]['Low'])
+        empty.append(periods[period]['Empty'])
+        ten_c.append(periods[period]['10c On'])
+        blocked.append(periods[period]['Blocked'])
+
+    return jsonify({
+        'labels': labels,
+        'full': full,
+        'half': half,
+        'low': low,
+        'empty': empty,
+        'ten_c': ten_c,
+        'blocked': blocked
+    })
 
 
 ###################
@@ -2094,7 +3239,7 @@ def analytics_monthly():
     c = conn.cursor()
 
     range_param = request.args.get('range', 'all')
-    event_types_param = request.args.get('event_types', 'kill')
+    event_types_param = request.args.get('event_types', 'strike')
 
     event_types = [
         e.strip()
@@ -2126,25 +3271,38 @@ def analytics_monthly():
         end_time = now
 
     placeholders = ','.join(['?'] * len(event_types))
-
     query = f'''
-        SELECT strftime('%m', datetime(event_time, 'unixepoch')) as month,
+        SELECT strftime('%Y', datetime(event_time, 'unixepoch')) as year,
+               strftime('%m', datetime(event_time, 'unixepoch')) as month,
                COUNT(*)
         FROM trap_events
         WHERE event_time >= ? AND event_time <= ?
         AND event_type IN ({placeholders})
-        GROUP BY month
+        GROUP BY year, month
+        ORDER BY year, month
     '''
-
     c.execute(query, (start_time, end_time, *event_types))
-
-    data = {row[0]: row[1] for row in c.fetchall()}
-
-    labels = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
-    values = [data.get(f"{i:02}", 0) for i in range(1, 13)]
-
+    rows = c.fetchall()
     conn.close()
-    return jsonify({'labels': labels, 'data': values})
+
+    month_labels = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
+
+    # Build per-year data
+    years_data = {}
+    for year, month, count in rows:
+        if year not in years_data:
+            years_data[year] = {f"{i:02}": 0 for i in range(1, 13)}
+        years_data[year][month] = count
+
+    sorted_years = sorted(years_data.keys())
+    series = []
+    for year in sorted_years:
+        series.append({
+            'year': year,
+            'data': [years_data[year].get(f"{i:02}", 0) for i in range(1, 13)]
+        })
+
+    return jsonify({'labels': month_labels, 'series': series})
 
 ## Analytics - Hourly
 
@@ -2155,7 +3313,7 @@ def analytics_hourly():
     c = conn.cursor()
     range_param = request.args.get('range', 'all')
     now = int(datetime.now().timestamp())
-    event_types_param = request.args.get('event_types', 'kill')
+    event_types_param = request.args.get('event_types', 'strike')
     event_types = [
         e.strip()
         for e in event_types_param.split(',')
@@ -2196,20 +3354,34 @@ def analytics_hourly():
 
     placeholders = ','.join(['?'] * len(event_types))
     query = f'''
-        SELECT strftime('%H', datetime(event_time + ?, 'unixepoch')) as hour,
+        SELECT strftime('%Y', datetime(event_time + ?, 'unixepoch')) as year,
+               strftime('%H', datetime(event_time + ?, 'unixepoch')) as hour,
                COUNT(*)
         FROM trap_events
         WHERE event_time >= ? AND event_time <= ?
         AND event_type IN ({placeholders})
-        GROUP BY hour
+        GROUP BY year, hour
+        ORDER BY year, hour
     '''
-    c.execute(query, (offset_seconds, start_time, end_time, *event_types))
-
-    data = {int(row[0]): row[1] for row in c.fetchall()}
-    labels = list(range(24))
-    values = [data.get(h, 0) for h in labels]
+    c.execute(query, (offset_seconds, offset_seconds, start_time, end_time, *event_types))
+    rows = c.fetchall()
     conn.close()
-    return jsonify({'labels': labels, 'data': values})
+
+    years_data = {}
+    for year, hour, count in rows:
+        if year not in years_data:
+            years_data[year] = {h: 0 for h in range(24)}
+        years_data[year][int(hour)] = count
+
+    sorted_years = sorted(years_data.keys())
+    series = []
+    for year in sorted_years:
+        series.append({
+            'year': year,
+            'data': [years_data[year].get(h, 0) for h in range(24)]
+        })
+
+    return jsonify({'labels': list(range(24)), 'series': series})
 
 
 @app.route('/api/analytics/events_timeline')
@@ -2221,7 +3393,7 @@ def analytics_events_timeline():
     bucket = request.args.get('bucket', 'month')  # month | week
 
     range_param = request.args.get('range', 'all')
-    event_types_param = request.args.get('event_types', 'kill')
+    event_types_param = request.args.get('event_types', 'strike')
 
     event_types = [
         e.strip()
@@ -2320,7 +3492,7 @@ def analytics_unique_traps_timeline():
     c = conn.cursor()
 
     range_param = request.args.get('range', 'all')
-    event_types_param = request.args.get('event_types', 'kill')
+    event_types_param = request.args.get('event_types', 'strike')
 
     event_types = [
         e.strip()
@@ -2384,7 +3556,7 @@ def analytics_most_active_traps():
     c = conn.cursor()
 
     range_param = request.args.get('range', 'all')
-    event_types_param = request.args.get('event_types', 'kill')
+    event_types_param = request.args.get('event_types', 'strike')
 
     event_types = [
         e.strip()
@@ -2488,6 +3660,55 @@ def me():
         'role': session.get('role', 'user')
     })
 
+## Current User
+
+@app.route('/api/user/me', methods=['GET'])
+@login_required
+def get_current_user():
+    """Returns current user's profile with role and project assignments"""
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    c.execute('SELECT id, username, role, email, email_verified, created_date FROM users WHERE id = ?', (session['user_id'],))
+    user_row = c.fetchone()
+    
+    if not user_row:
+        conn.close()
+        return jsonify({'error': 'User not found'}), 404
+    
+    user = {
+        'id': user_row[0],
+        'username': user_row[1],
+        'role': user_row[2],
+        'email': user_row[3],
+        'email_verified': bool(user_row[4]),
+        'created_date': user_row[5]
+    }
+    
+    # Get project assignments
+    if user['role'] == 'superuser':
+        # Superuser has access to all projects
+        c.execute('SELECT id, name, description, created_date FROM projects')
+        projects = [{'id': row[0], 'name': row[1], 'description': row[2], 'created_date': row[3]} 
+                   for row in c.fetchall()]
+        user['projects'] = projects
+        user['accessible_projects'] = [p['id'] for p in projects]
+    else:
+        # Regular user or project_admin - get projects they're admin of or member of
+        c.execute('''
+            SELECT DISTINCT p.id, p.name, p.description, p.created_date
+            FROM projects p
+            LEFT JOIN project_admins pa ON p.id = pa.project_id AND pa.user_id = ?
+            WHERE pa.user_id = ? OR p.created_by = ?
+        ''', (session['user_id'], session['user_id'], session['user_id']))
+        projects = [{'id': row[0], 'name': row[1], 'description': row[2], 'created_date': row[3]} 
+                   for row in c.fetchall()]
+        user['projects'] = projects
+        user['accessible_projects'] = [p['id'] for p in projects]
+    
+    conn.close()
+    return jsonify(user)
+
 ## Load Users
 
 @app.route('/api/users', methods=['GET'])
@@ -2496,15 +3717,16 @@ def get_users():
     conn = sqlite3.connect('trap_network.db')
     c = conn.cursor()
 
-    c.execute('SELECT id, username, role, created_date FROM users')
-
+    c.execute('SELECT id, username, role, created_date, email, status FROM users ORDER BY created_date DESC')
     users = []
     for row in c.fetchall():
         users.append({
             'id': row[0],
             'username': row[1],
             'role': row[2],
-            'created_date': row[3]
+            'created_at': row[3],
+            'email': row[4],
+            'status': row[5] or 'active'
         })
 
     conn.close()
@@ -2513,7 +3735,7 @@ def get_users():
 ##Create User
 
 @app.route('/api/users', methods=['POST'])
-@admin_required
+@superuser_required
 def create_user():
     data = request.json
 
@@ -2522,12 +3744,13 @@ def create_user():
 
     try:
         c.execute('''
-            INSERT INTO users (username, password_hash, role, created_date)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO users (username, password_hash, role, email_verified, created_date)
+            VALUES (?, ?, ?, ?, ?)
         ''', (
             data['username'],
             generate_password_hash(data['password']),
             data.get('role', 'user'),
+            0,
             int(datetime.now().timestamp())
         ))
         conn.commit()
@@ -2543,20 +3766,27 @@ def create_user():
 @admin_required
 def update_user(username):
     data = request.json
-    new_username = data.get('username')
-
+    new_username = data.get('username', '').strip()
+    new_email = data.get('email', '').strip().lower()
+    new_password = data.get('password', '').strip()
     if not new_username:
-        return jsonify({'error': 'Missing username'}), 400
-
+        return jsonify({'error': 'Username is required'}), 400
     conn = sqlite3.connect('trap_network.db')
     c = conn.cursor()
-
     try:
-        c.execute('UPDATE users SET username = ? WHERE username = ?', (new_username, username))
+        c.execute('UPDATE users SET username = ?, email = ? WHERE username = ?',
+                  (new_username, new_email or None, username))
         conn.commit()
     except sqlite3.IntegrityError:
+        conn.close()
         return jsonify({'error': 'Username already exists'}), 400
-
+    if new_password:
+        if len(new_password) < 8:
+            conn.close()
+            return jsonify({'error': 'Password must be at least 8 characters'}), 400
+        c.execute('UPDATE users SET password_hash = ? WHERE username = ?',
+                  (generate_password_hash(new_password), new_username))
+        conn.commit()
     conn.close()
     return jsonify({'success': True})
 
@@ -2599,33 +3829,22 @@ def change_password():
 ## - Change Role of User
 
 @app.route('/api/users/<username>/role', methods=['PUT'])
-@login_required
+@superuser_required
 def update_user_role(username):
-
     data = request.json
     new_role = data.get('role')
 
-    if new_role not in ['user', 'admin']:
+    if new_role not in ['user', 'project_admin', 'superuser']:
         return jsonify({'error': 'Invalid role'}), 400
 
     conn = sqlite3.connect('trap_network.db')
     c = conn.cursor()
 
-    # get requester role
-    ## c.execute('SELECT role FROM users WHERE username = ?', (session['user_id'],))
-    c.execute('SELECT role FROM users WHERE id = ?', (session['user_id'],))
-    requester = c.fetchone()
-
-    if not requester or requester[0] != 'admin':
-        conn.close()
-        return jsonify({'error': 'Unauthorized'}), 403
-
-    # prevent self-demotion
-    #  if username == session['user_id'] and new_role != 'admin':
-    if username == session['username']:
+    # prevent self-demotion from superuser
+    if username == session['username'] and new_role != 'superuser':
         conn.close()
         return jsonify({
-            'error': 'Admins cannot demote themselves'
+            'error': 'Superusers cannot demote themselves'
         }), 400
 
     c.execute('UPDATE users SET role = ? WHERE username = ?', (new_role, username))
@@ -2679,10 +3898,193 @@ def delete_user(user_id):
 
     return jsonify({'success': True})
 
+## Project Admin Management
+
+@app.route('/api/projects/<int:project_id>/admins', methods=['GET'])
+@login_required
+def get_project_admins(project_id):
+    """Get list of admins for a project"""
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    # Check if user has permission to view this project's admins
+    c.execute('SELECT role FROM users WHERE id = ?', (session['user_id'],))
+    user_role = c.fetchone()[0]
+    
+    if user_role != 'superuser':
+        c.execute('''
+            SELECT id FROM project_admins 
+            WHERE project_id = ? AND user_id = ?
+        ''', (project_id, session['user_id']))
+        if not c.fetchone():
+            conn.close()
+            return jsonify({'error': 'Access denied'}), 403
+    
+    c.execute('''
+        SELECT u.id, u.username, u.email, pa.assigned_date
+        FROM project_admins pa
+        JOIN users u ON pa.user_id = u.id
+        WHERE pa.project_id = ?
+    ''', (project_id,))
+    
+    admins = [{'id': row[0], 'username': row[1], 'email': row[2], 'assigned_date': row[3]} 
+              for row in c.fetchall()]
+    conn.close()
+    return jsonify(admins)
+
+@app.route('/api/projects/<int:project_id>/admins', methods=['POST'])
+@superuser_required
+def add_project_admin(project_id):
+    """Add a user as admin for a project"""
+    data = request.json
+    user_id = data.get('user_id')
+    
+    if not user_id:
+        return jsonify({'error': 'Missing user_id'}), 400
+    
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    try:
+        c.execute('''
+            INSERT INTO project_admins (project_id, user_id, assigned_date)
+            VALUES (?, ?, ?)
+        ''', (project_id, user_id, int(datetime.now().timestamp())))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify({'error': 'User is already admin of this project'}), 400
+    finally:
+        conn.close()
+    
+    return jsonify({'success': True})
+
+@app.route('/api/projects/<int:project_id>/admins/<int:user_id>', methods=['DELETE'])
+@superuser_required
+def remove_project_admin(project_id, user_id):
+    """Remove a user as admin from a project"""
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    c.execute('DELETE FROM project_admins WHERE project_id = ? AND user_id = ?', (project_id, user_id))
+    conn.commit()
+    conn.close()
+    
+    return jsonify({'success': True})
+
+## Billing Management
+
+@app.route('/api/billing/plans', methods=['GET'])
+@login_required
+def list_billing_plans():
+    """List all available billing plans"""
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    c.execute('SELECT id, name, slug, description, max_projects, max_users, max_traps, price_cents FROM billing_plans ORDER BY max_traps ASC')
+    
+    plans = []
+    for row in c.fetchall():
+        plans.append({
+            'id': row[0],
+            'name': row[1],
+            'slug': row[2],
+            'description': row[3],
+            'max_projects': row[4],
+            'max_users': row[5],
+            'max_traps': row[6],
+            'price_cents': row[7],
+            'price_display': f'${row[7]/100:.2f}' if row[7] > 0 else 'Free'
+        })
+    
+    conn.close()
+    return jsonify(plans)
+
+@app.route('/api/billing/plans', methods=['POST'])
+@superuser_required
+def create_billing_plan():
+    """Create a new billing plan (superuser only)"""
+    data = request.json
+    
+    required_fields = ['name', 'slug', 'max_projects', 'max_users', 'max_traps']
+    if not all(field in data for field in required_fields):
+        return jsonify({'error': 'Missing required fields'}), 400
+    
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    try:
+        c.execute('''
+            INSERT INTO billing_plans (name, slug, description, max_projects, max_users, max_traps, price_cents, created_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            data['name'],
+            data['slug'],
+            data.get('description', ''),
+            data['max_projects'],
+            data['max_users'],
+            data['max_traps'],
+            data.get('price_cents', 0),
+            int(datetime.now().timestamp())
+        ))
+        conn.commit()
+        plan_id = c.lastrowid
+    except sqlite3.IntegrityError as e:
+        conn.close()
+        return jsonify({'error': str(e)}), 400
+    
+    conn.close()
+    return jsonify({'success': True, 'plan_id': plan_id})
+
+@app.route('/api/projects/<int:project_id>/subscription', methods=['GET'])
+@login_required
+def get_project_subscription(project_id):
+    """Get subscription details for a project"""
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    
+    # Get subscription and plan info
+    c.execute('''
+        SELECT s.id, s.status, s.start_date, s.renewal_date, 
+               bp.name, bp.slug, bp.max_projects, bp.max_users, bp.max_traps, bp.price_cents
+        FROM subscriptions s
+        JOIN billing_plans bp ON s.billing_plan_id = bp.id
+        WHERE s.project_id = ? AND s.status = 'active'
+    ''', (project_id,))
+    
+    row = c.fetchone()
+    conn.close()
+    
+    if not row:
+        return jsonify({'error': 'No active subscription'}), 404
+    
+    return jsonify({
+        'subscription_id': row[0],
+        'status': row[1],
+        'start_date': row[2],
+        'renewal_date': row[3],
+        'plan': {
+            'name': row[4],
+            'slug': row[5],
+            'max_projects': row[6],
+            'max_users': row[7],
+            'max_traps': row[8],
+            'price_cents': row[9],
+            'price_display': f'${row[9]/100:.2f}' if row[9] > 0 else 'Free'
+        }
+    })
+
+@app.route('/api/projects/<int:project_id>/feature-limits', methods=['GET'])
+@login_required
+def get_feature_limits_api(project_id):
+    """Get current usage and limits for a project"""
+    limits = get_feature_limits(project_id)
+    return jsonify(limits)
+
 ## Upload CSV with Event Data
 
 @app.route('/api/upload_csv', methods=['POST'])
-@login_required
+@admin_required
 def upload_csv():
     try:
         if 'file' not in request.files:
@@ -2703,16 +4105,16 @@ def upload_csv():
         c = conn.cursor()
         c.execute('''
             UPDATE nodes
-            SET total_kills = (
+            SET total_strikes = (
                 SELECT COUNT(*)
                 FROM trap_events te
                 WHERE te.trap_name = nodes.name
-                  AND te.event_type = 'kill'
+                  AND te.event_type = 'strike'
             )
             WHERE nodes.name IN (
                 SELECT DISTINCT trap_name
                 FROM trap_events
-                WHERE event_type = 'kill'
+                WHERE event_type = 'strike'
             )
         ''')
         conn.commit()
@@ -2745,7 +4147,7 @@ def nodes_heatmap():
     conn = sqlite3.connect('trap_network.db')
     c = conn.cursor()
 
-    conditions = ["te.event_type = 'kill'", "n.latitude IS NOT NULL", "n.longitude IS NOT NULL"]
+    conditions = ["te.event_type = 'strike'", "n.latitude IS NOT NULL", "n.longitude IS NOT NULL"]
     params = []
 
     from_ts = request.args.get('from_ts', '')

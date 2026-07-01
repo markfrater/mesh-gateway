@@ -4,6 +4,7 @@
     <title>Trap Network - Dashboard</title>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <style>
@@ -337,30 +338,64 @@
         .bulk-menu-item:hover {
             background: #f8f9fa;
         }
+        .hide-checkboxes .checkbox-cell,
+        .hide-checkboxes td:first-child {
+            display: none;
+        }
 
+        #mapPanel.map-maximised {
+            position: fixed !important;
+            top: 60px;
+            left: 0;
+            width: 100vw !important;
+            height: calc(100vh - 60px) !important;
+            z-index: 2000;
+            margin: 0;
+            background: white;
+        }
+        #mapPanel.map-maximised #map {
+            height: 100% !important;
+        }
+        
+        #trapTimelineControls.controls-maximised {
+            position: fixed !important;
+            top: 0;
+            left: 0;
+            width: 100vw !important;
+            z-index: 2001;
+            margin: 0;
+            padding: 8px 10px !important;
+            background: #f8f9fa !important;
+            border-radius: 0;
+        }
+        .leaflet-control {
+            z-index: 2002 !important;
+        }
     </style>
 </head>
 <body>
     <!-- Top Menu -->
     <div class="top-menu">
-        <div class="logo">🎯 Trap Network</div>
+        <div class="logo"><img src="/images/logo-nav.png" alt="Trap Network" style="height:40px; vertical-align:middle;"> Trap Network</div>
         <div class="menu-items">
-            <div class="menu-item active" onclick="showPage('dashboard', this)">
-                <i class="fas fa-home"></i> Dashboard
-            </div>
-            <div class="menu-item" onclick="showPage('traps', this)">
+            <div class="menu-item active" onclick="showPage('traps', this)">
                 <i class="fas fa-map-marked-alt"></i> Traps
             </div>
             <div class="menu-item" onclick="showPage('analytics',this)">
                 <i class="fas fa-chart-line"></i> Analytics
             </div>
-            <div class="menu-item" onclick="showPage('settings', this)">
+            <div class="menu-item" onclick="showPage('dashboard', this)">
+                <i class="fas fa-list"></i> Events
+            </div>
+            <div class="menu-item" id="adminTabMenuItem" onclick="showPage('settings', this)">
                 <i class="fas fa-tools"></i> Admin
             </div>
-        </div>
+        </div>>
         <div class="user-menu">
             <i class="fas fa-user"></i>
-            <span id="topMenuUserLabel"></span>
+            <span id="topMenuUserLabel" onclick="showModal('accountModal')"
+                style="cursor:pointer; text-decoration:underline; text-underline-offset:3px;"
+                title="Account settings"></span>
             <a href="/logout" style="color: white; margin-left: 15px; text-decoration: none;">
                 <i class="fas fa-sign-out-alt"></i> Logout
             </a>
@@ -370,34 +405,37 @@
     <!-- Main Content -->
     <div class="content">
         <!-- Dashboard Page -->
-        <div id="dashboard" class="page active">
-            <h1 style="margin-bottom: 20px;">Dashboard</h1>
-            
-            <div class="stats-grid">
-                <div class="stat-card">
-                    <div class="icon"><i class="fas fa-map-pin"></i></div>
-                    <div class="value" id="totalTraps">0</div>
-                    <div class="label">Total Traps</div>
-                </div>
-                <div class="stat-card">
-                    <div class="icon"><i class="fas fa-heartbeat"></i></div>
-                    <div class="value" id="activeTraps">0</div>
-                    <div class="label">Active (1h)</div>
-                </div>
-                <div class="stat-card">
-                    <div class="icon"><i class="fas fa-exclamation-triangle"></i></div>
-                    <div class="value" id="triggeredTraps">0</div>
-                    <div class="label">Triggered</div>
-                </div>
-                <div class="stat-card">
-                    <div class="icon"><i class="fas fa-bell"></i></div>
-                    <div class="value" id="eventsToday">0</div>
-                    <div class="label">Events Today</div>
-                </div>
-            </div>
-            
+        <div id="dashboard" class="page">
+            <h1 style="margin-bottom: 20px;">Events</h1>
+
+            <!-- Export Event Data Panel -->
             <div class="panel">
-                <h2>Recent Events</h2>
+                <h2>Export Event Data</h2>
+                <p>Download trap event records as a CSV file. Optionally filter by date range or event type.</p>
+                <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 16px;">
+                    <div class="form-group" style="margin: 0;">
+                        <label>Event Type</label>
+                        <select id="exportEventType">
+                            <option value="">All event types</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin: 0;">
+                        <label>Date From</label>
+                        <input type="date" id="exportDateFrom">
+                    </div>
+                    <div class="form-group" style="margin: 0;">
+                        <label>Date To</label>
+                        <input type="date" id="exportDateTo">
+                    </div>
+                    <button class="btn btn-success" onclick="exportEventData()">
+                        <i class="fas fa-download"></i> Export CSV
+                    </button>
+                </div>
+                <div id="exportStatus" style="margin-top: 8px;"></div>
+            </div>
+
+            <div class="panel">
+                <h2>Recorded Strikes and Logged Field Data</h2>
                 <div style="margin-bottom: 10px; display: flex; gap: 15px; align-items: center; flex-wrap: wrap;">
 
             <div style="display:flex; gap:8px; align-items:center;">
@@ -475,12 +513,12 @@
         
 
 <!-- Traps Page -->
-<div id="traps" class="page">
+<div id="traps" class="page active">
     <h1 style="margin-bottom: 20px;">Trap Management</h1>
 
     <!-- ✅ TOOLBAR (restored) -->
     <div class="toolbar">
-        <input type="text" class="search" id="trapSearch" placeholder="Search traps..."
+        <input type="text" class="search" id="trapSearch" placeholder="Search or filter traps by name..."
             oninput="debouncedTrapSearch(this.value)">
 
         <button class="btn btn-secondary" onclick="clearTrapSearch()" id="trapSearchClearBtn" style="display:none;">
@@ -532,7 +570,7 @@
     <div class="panel" style="padding: 10px 15px;">
 
         <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; flex-wrap:wrap; gap:10px;">
-            <h2 style="margin:0;">Trap Nodes (<span id="trapCount">0</span>)</h2>
+            <h2 style="margin:0;">Total Traps (<span id="trapCount">0</span>)</h2>
         </div>
 
         <div id="trapTimelineControls" style="display:none; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:8px; padding:8px 10px; background:#f8f9fa; border-radius:6px;">
@@ -564,16 +602,17 @@
             </button>
         </div>
 
-        <div style="position:relative; margin-bottom:10px;">
+     <div id="mapPanel" style="position:relative; margin-bottom:10px;">
             <div id="map" style="height:500px;"></div>
-
             <!-- Map Layer Controls -->
             <div style="position:absolute; top:10px; right:10px; z-index:1000; display:flex; gap:5px; flex-wrap:wrap;">
                 <button class="btn btn-secondary" onclick="setMapView('street')">Street</button>
                 <button class="btn btn-secondary" onclick="setMapView('satellite')">Satellite</button>
                 <button class="btn btn-secondary" onclick="setMapView('topo')">Topo</button>
                 <button class="btn btn-secondary" id="heatmapToggleBtn" onclick="toggleHeatmap()">Heatmap</button>
-                <div id="heatmapControls" style="display:none; align-items:center; gap:6px;">
+                <button class="btn btn-secondary" id="mapMaximiseBtn" onclick="toggleMapMaximise()" title="Maximise map">⛶</button>
+                <button class="btn btn-secondary" id="mapMinimiseBtn" onclick="toggleMapMaximise()" title="Restore map" style="display:none;">✕</button>
+                <div id="heatmapControls" style="display:none; align-items:center; gap:6px;">   
                     <label style="font-size:12px; color:#333; margin:0; white-space:nowrap; background:white; padding:2px 4px; border-radius:3px;">Intensity</label>
                     <input type="range" id="heatmapIntensity" min="1" max="10" value="4"
                         style="width:80px; cursor:pointer;"
@@ -585,10 +624,10 @@
             <!-- Legend -->
             <div style="position:absolute; bottom:10px; right:10px; z-index:1000; background:white; padding:8px 10px; border-radius:8px; box-shadow:0 2px 6px rgba(0,0,0,0.2); font-size:12px;">
                 <div style="font-weight:600; margin-bottom:5px;">Trap Status</div>
-                <div><span style="color:green;">●</span> Active</div>
-                <div><span style="color:red;">●</span> Triggered</div>
-                <div><span style="color:orange;">●</span> Tampered</div>
-                <div><span style="color:gray;">●</span> Offline</div>
+                <div><span style="color:green;">●</span> Active (synced &lt; 6 months)</div>
+                <div><span style="color:#e67e22;">●</span> No Recent Sync (6&ndash;12 months)</div>
+                <div><span style="color:red;">●</span> No Sync (&gt; 12 months)</div>
+                <div><span style="color:gray;">●</span> Never Synced)</div>
             </div>
         </div> <!-- closes position:relative map wrapper -->
 
@@ -641,11 +680,15 @@
                     <th onclick="sortTable('state')" style="cursor:pointer;">
                         Status <span class="sort-icon"><i class="fas fa-sort"></i></span>
                     </th>
-                    <th>Battery</th>
-                    <th onclick="sortTable('lastSeen')" style="cursor:pointer;">
-                        Last Seen <span class="sort-icon"><i class="fas fa-sort"></i></span>
+                    <th onclick="sortTable('lastStrike')" style="cursor:pointer;">
+                        Last Strike <span class="sort-icon"><i class="fas fa-sort"></i></span>
                     </th>
-                    <th>Source</th>
+                    <th onclick="sortTable('totalStrikes')" style="cursor:pointer;">
+                        Total Strikes <span class="sort-icon"><i class="fas fa-sort"></i></span>
+                    </th>
+                    <th onclick="sortTable('lastSynced')" style="cursor:pointer;">
+                        Last Synced <span class="sort-icon"><i class="fas fa-sort"></i></span>
+                    </th>
                     <th>Actions</th>
                 </tr>
             </thead>
@@ -689,25 +732,45 @@
             </div>
             
             <div class="panel">
-                <h2 id="monthlyChartTitle">Events by Month</h2>
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <h2 id="monthlyChartTitle" style="margin:0;">Strikes Timeline</h2>
+                    <button id="seedDataToggleBtn" class="btn btn-secondary" style="display:none; font-size:12px;" onclick="toggleSeedData()">
+                        Hide Seed Data
+                    </button>
+                </div>
                 <canvas id="monthlyChart" style="max-height: 400px;"></canvas>
                 <div style="font-size: 0.8em; color: #888; margin-top: 4px;">
-                    Tip: Click and drag on the chart to filter all analytics to a custom date range.
+                    Tips: Click and drag on the chart to filter all analytics to a custom date range. <br>Click on the legend to hide a data series.
                 </div>
             </div>
 
             <div class="panel">
-                <h2 id="mostActiveTrapsTitle">Most Active Traps</h2>
-                <canvas id="mostActiveTrapsChart" style="max-height: 400px;"></canvas>
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <h2 id="gasStatusChartTitle" style="margin:0;">Gas Status by Month (from field notes)</h2>
+                    <button id="gasStatusToggleBtn" class="btn btn-secondary" style="font-size:12px;" onclick="toggleGasStatusMode()">
+                        Show as Percentage
+                    </button>
+                </div>
+                <canvas id="gasStatusChart" style="max-height: 400px;"></canvas>
             </div>
 
             <div class="panel">
-                <h2 id="seasonalChartTitle">Events by Season</h2>
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <h2 id="lureStatusChartTitle" style="margin:0;">Lure Status by Month (from field notes)</h2>
+                    <button id="lureStatusToggleBtn" class="btn btn-secondary" style="font-size:12px;" onclick="toggleLureStatusMode()">
+                        Show as Percentage
+                    </button>
+                </div>
+                <canvas id="lureStatusChart" style="max-height: 400px;"></canvas>
+            </div>
+
+            <div class="panel">
+                <h2 id="seasonalChartTitle">Strikes by Season</h2>
                 <canvas id="seasonalChart" style="max-height: 400px;"></canvas>
             </div>
             
             <div class="panel">
-                <h2 id="timeChartTitle">Events by Time of Day</h2>
+                <h2 id="timeChartTitle">Strikes by Time of Day</h2>
                 <canvas id="timeChart" style="max-height: 400px;"></canvas>
             </div>
         </div>
@@ -816,34 +879,64 @@
                 <div id="fieldImportStatus" style="margin-top: 12px; display: none;"></div>
             </div>
 
-            <!-- Export Event Data Panel -->
+            <!-- Import Seed Collection Panel -->
             <div class="panel">
-                <h2>Export Event Data</h2>
-                <p>Download trap event records as a CSV file. Optionally filter by date range or event type.</p>
-                <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 16px;">
-                    <div class="form-group" style="margin: 0;">
-                        <label>Event Type</label>
-                        <select id="exportEventType">
-                            <option value="">All event types</option>
-                        </select>
+                <h2>Import DOC Seed Collection Data</h2>
+                <p>Upload a Seed Collection CSV to overlay beech mast seed-fall data on the Strikes by Month chart on the Analytics page. Download data from the <a href="https://docnewzealand.shinyapps.io/seedrain_shiny/" target="_blank" rel="noopener">DOC Seed Rain Monitoring portal</a>.</p>
+                <p><strong>Expected columns:</strong>
+                    <code>MonitoringPlace</code>, <code>DateCollected</code>, <code>SpeciesName</code>,
+                    <code>Average</code>, <code>CumSum_Year</code>
+                </p>
+                <p style="font-size:13px; color:#7f8c8d;">Only one Monitoring Place can be active at a time — after you select a place in Step 2, importing will replace any previously imported seed data. Only rows falling within your project's existing event timeline (first to last recorded trap event) will be imported.</p>
+                <div id="seedStep1">
+                    <div class="upload-area" id="seedUploadArea">
+                        <i class="fas fa-seedling" style="font-size: 48px; color: #95a5a6; margin-bottom: 15px;"></i>
+                        <p>Drop Seed Collection CSV here or click to browse</p>
+                        <input type="file" id="seedCsvInput" accept=".csv" style="display: none;">
                     </div>
-                    <div class="form-group" style="margin: 0;">
-                        <label>Date From</label>
-                        <input type="date" id="exportDateFrom">
-                    </div>
-                    <div class="form-group" style="margin: 0;">
-                        <label>Date To</label>
-                        <input type="date" id="exportDateTo">
-                    </div>
-                    <button class="btn btn-success" onclick="exportEventData()">
-                        <i class="fas fa-download"></i> Export CSV
+                    <div id="seedAnalyseStatus" style="margin-top:8px; color:#7f8c8d; font-size:13px;"></div>
+                    <button id="seedAnalyseBtn" class="btn btn-success" style="margin-top:15px;" disabled onclick="submitSeedAnalyse()">
+                        <i class="fas fa-search"></i> Analyse File
                     </button>
                 </div>
-                <div id="exportStatus" style="margin-top: 8px;"></div>
+
+                <div id="seedStep2" style="display:none;">
+                    <div style="margin-bottom:10px;">
+                        <label style="font-weight:600; display:block; margin-bottom:4px;">Monitoring Place to import</label>
+                        <select id="seedPlaceSelect" style="padding:8px; width:300px; border:1px solid #ccc; border-radius:4px;"></select>
+                    </div>
+                    <div style="display:flex; gap:10px;">
+                        <button class="btn btn-success" onclick="submitSeedImport()">
+                            <i class="fas fa-upload"></i> Import Selected Place
+                        </button>
+                        <button class="btn btn-secondary" onclick="resetSeedImport()">
+                            Choose a different file
+                        </button>
+                    </div>
+                </div>
+
+                <div id="seedImportStatus" style="margin-top: 12px; display: none;"></div>
             </div>
 
            <div id="usersSection" class="panel">
            <h3>User Management</h3>
+
+           <!-- Pending approvals -->
+           <div id="pendingUsersSection" style="display:none; margin-bottom:20px;">
+               <h4 style="color:#e67e22; margin-bottom:10px;">⏳ Awaiting Approval</h4>
+               <table id="pendingUsersTable" style="width:100%; border-collapse:collapse; font-size:13px;">
+                   <thead>
+                       <tr style="background:#fef9f0;">
+                           <th style="padding:8px; text-align:left; border-bottom:2px solid #f39c12;">Username</th>
+                           <th style="padding:8px; text-align:left; border-bottom:2px solid #f39c12;">Email</th>
+                           <th style="padding:8px; text-align:left; border-bottom:2px solid #f39c12;">Registered</th>
+                           <th style="padding:8px; text-align:left; border-bottom:2px solid #f39c12;">Actions</th>
+                       </tr>
+                   </thead>
+                   <tbody id="pendingUsersBody"></tbody>
+               </table>
+           </div>
+
            <div id="userManagementControls">
                <div style="margin-bottom: 15px; display: flex; gap: 10px;">
                    <input type="text" id="newUsername" placeholder="Username">
@@ -859,36 +952,16 @@
               <thead>
                  <tr>
                    <th>Username</th>
+                   <th>Email</th>
                    <th>Role</th>
+                   <th>Status</th>
                    <th>Created</th>
                    <th>Action</th>
                  </tr>
               </thead>
               <tbody></tbody>
             </table>
-         </div> 
-         <div class="panel">
-            <h3>My Account</h3>
-         
-             <p><b>Username:</b> <span id="myUsername"></span></p>
-             <p><b>Role:</b> <span id="myRole"></span></p>
-         
-             <hr>
-
-             <h4>Change Password</h4>
-
-             <div class="form-group">
-                 <label>Current Password</label>
-                 <input type="password" id="currentPassword">
-             </div>
-
-             <div class="form-group">
-                 <label>New Password</label>
-                 <input type="password" id="newPassword">
-             </div>
-
-             <button class="btn btn-success" onclick="changePassword()">Update Password</button>
-         </div>
+        </div>
         </div>
     </div>
     
@@ -1003,6 +1076,61 @@
         </div>
     </div>
 
+    <!-- Edit User Modal -->
+    <div id="editUserModal" class="modal">
+        <div class="modal-content" style="max-width:420px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
+                <h3 style="margin:0;">Edit User</h3>
+                <span class="close" onclick="closeModal('editUserModal')">&times;</span>
+            </div>
+            <div class="form-group">
+                <label>Username</label>
+                <input type="text" id="editUserUsername" style="width:100%; padding:8px; border:1px solid #ccc; border-radius:4px;">
+            </div>
+            <div class="form-group">
+                <label>Email Address</label>
+                <input type="email" id="editUserEmail" style="width:100%; padding:8px; border:1px solid #ccc; border-radius:4px;">
+            </div>
+            <div class="form-group">
+                <label>New Password <span style="font-weight:normal; color:#7f8c8d;">(leave blank to keep current)</span></label>
+                <input type="password" id="editUserPassword" placeholder="At least 8 characters" style="width:100%; padding:8px; border:1px solid #ccc; border-radius:4px;">
+            </div>
+            <div style="display:flex; gap:10px; margin-top:20px;">
+                <button class="btn btn-success" onclick="saveEditUser()">Save</button>
+                <button class="btn btn-secondary" onclick="closeModal('editUserModal')">Cancel</button>
+            </div>
+            <div id="editUserStatus" style="margin-top:10px; font-size:13px;"></div>
+        </div>
+    </div>
+
+    <!-- Account Settings Modal -->
+    <div id="accountModal" class="modal">
+        <div class="modal-content" style="max-width:420px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
+                <h3 style="margin:0;">Account Settings</h3>
+                <span class="close" onclick="closeModal('accountModal')">&times;</span>
+            </div>
+            <div style="margin-bottom:16px; padding-bottom:16px; border-bottom:1px solid #eee;">
+                <p><strong>Username:</strong> <span id="accountUsername"></span></p>
+                <p style="margin-top:6px;"><strong>Role:</strong> <span id="accountRole"></span></p>
+            </div>
+            <h4 style="margin-bottom:12px;">Change Password</h4>
+            <div class="form-group">
+                <label>Current Password</label>
+                <input type="password" id="accountCurrentPassword" style="width:100%; padding:8px; border:1px solid #ccc; border-radius:4px;">
+            </div>
+            <div class="form-group">
+                <label>New Password</label>
+                <input type="password" id="accountNewPassword" style="width:100%; padding:8px; border:1px solid #ccc; border-radius:4px;">
+            </div>
+            <div style="display:flex; gap:10px; margin-top:16px;">
+                <button class="btn btn-success" onclick="changePasswordFromModal()">Update Password</button>
+                <button class="btn btn-secondary" onclick="closeModal('accountModal')">Close</button>
+            </div>
+            <div id="accountPasswordStatus" style="margin-top:10px; font-size:13px;"></div>
+        </div>
+    </div>
+
     <!-- Trap Event Modal -->
     <div id="trapEventModal" style="
         display:none;
@@ -1052,7 +1180,7 @@
         </div>
     </div>
  
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.heat/0.2.0/leaflet-heat.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="/static/dashboard.js"></script> 

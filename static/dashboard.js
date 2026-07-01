@@ -104,9 +104,30 @@ function safeTrap(t) {
         lastSeen: t.last_seen,
         source: t.source,
         state: t.current_state,
-        total_kills: t.total_kills,
-        last_synced: t.last_synced
+        total_strikes: t.total_strikes,
+        last_synced: t.last_synced,
+        last_strike: t.last_strike
     };
+}
+
+function getTrapSyncColor(stateValue, lastSynced) {
+    switch (stateValue) {
+        case 'Active':         return '#28a745';  // green
+        case 'No Recent Sync': return '#e67e22';  // orange
+        case 'Failed':         return '#e74c3c';  // red
+        case 'Abandoned':
+        case 'Misnamed':
+        case 'Never Synced':
+        case 'UNKNOWN':
+        default:
+            // Fallback: compute from last_synced for nodes not yet migrated
+            if (!lastSynced) return '#95a5a6';
+            const nowSeconds = Date.now() / 1000;
+            const age = nowSeconds - lastSynced;
+            if (age <= 6 * 30 * 86400)  return '#28a745';
+            if (age <= 12 * 30 * 86400) return '#e67e22';
+            return '#e74c3c';
+    }
 }
 // -----------------------------
 // MAP
@@ -124,34 +145,29 @@ function initMap() {
     map = L.map('map').setView([-45.39, 167.47], 13);
 
     streetLayer = L.tileLayer(
-        'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+        '/tile_proxy/osm/{z}/{x}/{y}.png',
         { attribution: '© OpenStreetMap contributors' }
     );
     satelliteLayer = L.tileLayer(
         'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
         { attribution: 'Tiles © Esri' }
     );
-
-    const LINZ_KEY = 'ccb79984b9d846849bc57dc958ccf776';
     topo50 = L.tileLayer(
-        `https://tiles-a.data-cdn.linz.govt.nz/services;key=${LINZ_KEY}/tiles/v4/layer=50767/EPSG:3857/{z}/{x}/{y}.png`,
-        { attribution: '© LINZ Topo50' }
+        '/tile_proxy/linz50/{z}/{x}/{y}.png',
+        { attribution: '© LINZ Topo50', maxZoom: 18 }
     );
     topo250 = L.tileLayer(
-        `https://tiles-a.data-cdn.linz.govt.nz/services;key=${LINZ_KEY}/tiles/v4/layer=50798/EPSG:3857/{z}/{x}/{y}.png`,
-        { attribution: '© LINZ Topo250' }
+        '/tile_proxy/linz250/{z}/{x}/{y}.png',
+        { attribution: '© LINZ Topo250', maxZoom: 16 }
     );
 
     currentBase = 'topo';
     currentLayer = null;
     updateTopoLayer();
-
     map.on('zoom', updateTopoLayer);
     updateTopoLayer();
 }
-
-
-function getTopoLayer() {
+ function getTopoLayer() {
     if (!map) return null;
 
     return map.getZoom() >= 12 ? topo50 : topo250;
@@ -173,6 +189,29 @@ function updateTopoLayer() {
     currentLayer = newLayer;
     map.addLayer(currentLayer);
 }
+
+function toggleMapMaximise() {
+    const panel = document.getElementById('mapPanel');
+    const controls = document.getElementById('trapTimelineControls');
+    const maxBtn = document.getElementById('mapMaximiseBtn');
+    const minBtn = document.getElementById('mapMinimiseBtn');
+    const isMaximised = panel.classList.toggle('map-maximised');
+    if (controls) controls.classList.toggle('controls-maximised', isMaximised);
+    maxBtn.style.display = isMaximised ? 'none' : '';
+    minBtn.style.display = isMaximised ? '' : 'none';
+    // Invalidate Leaflet size so tiles redraw correctly
+    setTimeout(() => map.invalidateSize(), 100);
+}
+
+// Close maximised map on Escape key
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+        const panel = document.getElementById('mapPanel');
+        if (panel.classList.contains('map-maximised')) {
+            toggleMapMaximise();
+        }
+    }
+});
 
 function setMapView(view) {
     if (!map) return;
@@ -263,12 +302,12 @@ async function loadDashboard() {
     // currentUser = data.current_user;
     // currentRole = data.current_role;
 
-    document.getElementById('totalTraps').textContent = data.total_traps || 0;
-    document.getElementById('activeTraps').textContent = data.active_traps || 0;
-    document.getElementById('triggeredTraps').textContent = data.triggered_traps || 0;
-    document.getElementById('eventsToday').textContent = data.events_today || 0;
-    document.getElementById('eventTotalCount').textContent =
-    `(${data.total_events || 0} events)`;
+    const _set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+    _set('totalTraps', data.total_traps || 0);
+    _set('activeTraps', data.active_traps || 0);
+    _set('triggeredTraps', data.triggered_traps || 0);
+    _set('eventsToday', data.events_today || 0);
+    _set('eventTotalCount', `(${data.total_events || 0} events)`);
 
     const tbody = document.getElementById('recentEventsBody');
     tbody.innerHTML = '';
@@ -317,8 +356,9 @@ async function loadTraps(page = 1) {
         'name': 'name',
         'group': 'group_name',
         'state': 'current_state',
-        'lastSeen': 'last_seen',
-        'source': 'source'
+        'lastSynced': 'last_synced',
+        'lastStrike': 'last_strike',
+        'totalStrikes': 'total_strikes'
     };
     const dbSortCol = sortColMap[sortColumn] || 'name';
     const dbSortDir = sortAsc ? 'asc' : 'desc';
@@ -345,43 +385,55 @@ async function loadMapTraps() {
     const res = await fetch('/api/nodes_map');
     const traps = await res.json();
     window._allMapTraps = traps; // store for marker colour updates
-
     // Clear existing markers
     Object.values(markers).forEach(m => map?.removeLayer(m));
     Object.keys(markers).forEach(k => delete markers[k]);
 
+    // Detect exact-duplicate coordinates and nudge each into a small circle
+    // around the true point so every marker stays independently visible/clickable.
+    const coordGroups = {};
+    traps.forEach(t => {
+        if (t.latitude == null || t.longitude == null) return;
+        const key = `${t.latitude.toFixed(6)},${t.longitude.toFixed(6)}`;
+        (coordGroups[key] = coordGroups[key] || []).push(t);
+    });
+    const offsetMeters = 3; // spacing between co-located markers
+    Object.values(coordGroups).forEach(group => {
+        if (group.length < 2) return;
+        const metersPerDegLat = 111320;
+        group.forEach((t, idx) => {
+            const angle = (2 * Math.PI * idx) / group.length;
+            const dLat = (offsetMeters * Math.cos(angle)) / metersPerDegLat;
+            const metersPerDegLon = metersPerDegLat * Math.cos(t.latitude * Math.PI / 180);
+            const dLon = (offsetMeters * Math.sin(angle)) / metersPerDegLon;
+            t._mapLat = t.latitude + dLat;
+            t._mapLon = t.longitude + dLon;
+        });
+    });
+
     traps.forEach(t => {
         const trap = safeTrap(t);
         if (!map || !trap.lat || !trap.lon) return;
-
-        const color =
-            trap.state === 'TRIGGERED' ? '#e74c3c' :
-            trap.state === 'Abandoned' ? '#95a5a6' :
-            trap.source === 'gpx'      ? '#777' :
-                                         '#28a745';
-
-        const batteryDisplay = (trap.battery !== null && trap.battery !== undefined && trap.battery !== '')
-            ? `${trap.battery}%` : '?%';
-
+        const plotLat = t._mapLat ?? trap.lat;
+        const plotLon = t._mapLon ?? trap.lon;
+        const color = getTrapSyncColor(trap.state, trap.last_synced);
+        const isOffline = (color === '#95a5a6'); // grey — Offline/Abandoned/Misnamed/never-synced
         const icon = L.divIcon({
             className: '',
             html: `<div style="width:14px;height:14px;background:${color};border-radius:50%;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,0.4)"></div>`
         });
-
-        const m = L.marker([trap.lat, trap.lon], {icon}).addTo(map);
-
+        const m = L.marker([plotLat, plotLon], {icon, zIndexOffset: isOffline ? -1000 : 0}).addTo(map);
         const lastSync = trap.last_synced
             ? new Date(trap.last_synced * 1000).toLocaleDateString('en-NZ', {day:'2-digit', month:'short', year:'numeric'})
             : 'Unknown';
-        const kills = (trap.total_kills !== null && trap.total_kills !== undefined)
-            ? trap.total_kills : '—';
-
+        const strikes = (trap.total_strikes !== null && trap.total_strikes !== undefined)
+            ? trap.total_strikes : '—';
         m.bindPopup(`
             <b>${trap.name}</b><br>
-            All Time Kills: ${kills}<br>
-            Last Sync: ${lastSync}
+            All Time Strikes: ${strikes}<br>
+            <span style="color:${color};">●</span> Last Sync: ${lastSync}<br>
+            <a href="#" onclick="event.preventDefault(); openTrapEvents('${trap.id}');" style="color:#2980b9;">View History</a>
         `);
-
         markers[trap.id] = m;
     }); // closes traps.forEach
 
@@ -411,13 +463,11 @@ function highlightSearchMarkers(matchedIds) {
         let color, size, border;
 
         if (matchedIds === null) {
-            // Restore original status colour
-            color = trap.current_state === 'TRIGGERED' ? '#e74c3c' :
-                    trap.current_state === 'Abandoned'  ? '#95a5a6' :
-                    trap.source === 'gpx'               ? '#777' :
-                                                          '#28a745';
+            // Restore original sync-health colour
+            color = getTrapSyncColor(trap.current_state, trap.last_synced);
             size = '14px';
             border = '2px';
+
         } else if (matchedIds.has(nodeId)) {
             // Matched — blue and slightly larger
             color = '#3498db';
@@ -527,7 +577,7 @@ function getTrapWindow(sliderVal) {
 let trapPlayInterval = null;
 let trapPlaying = false;
 const TRAP_PLAY_STEP = 3;       // slider units to advance per step (0-100 range)
-const TRAP_PLAY_INTERVAL = 750; // ms between steps
+const TRAP_PLAY_INTERVAL = 500; // ms between steps
 
 function toggleTrapPlay() {
     if (trapPlaying) {
@@ -783,6 +833,16 @@ function renderTraps(traps = allTraps) {
                 ? `${trap.battery}%`
                 : '?%';
 
+        const strikesDisplay =
+            trap.total_strikes !== null && trap.total_strikes !== undefined
+                ? trap.total_strikes
+                : '—';
+
+        const lastStrikeDisplay =
+            trap.last_strike !== null && trap.last_strike !== undefined
+                ? formatDate(trap.last_strike)
+                : 'Never';        
+
         const groupColorRaw = (allGroups.find(g => g.name === trap.group)?.color) || '#95a5a6';
         // Convert hex to pastel background (mix with white at 75%) and dark text
         function hexToRgb(hex) {
@@ -797,22 +857,23 @@ function renderTraps(traps = allTraps) {
 
         tr.innerHTML = `
             <td><input type="checkbox" class="trap-checkbox" value="${trap.id}" onchange="updateDeleteButton()"></td>
-            <td>${trap.name}</td>
+            <td><a href="#" onclick="event.preventDefault(); openTrapEvents('${trap.id}');" style="color:#2c3e50; text-decoration:underline; cursor:pointer;">${trap.name}</a></td>
             <td><span class="group-badge" style="background:${pastelBg}; color:${darkText};">${trap.group}</span></td>
             <td><span class="status-badge ${statusClass}">${trap.state || 'Unknown'}</span></td>
-            <td>${batteryDisplay}</td>
-            <td>${trap.lastSeen ? formatDate(trap.lastSeen) : 'Never'}</td>
-            <td>${trap.source}</td>
+            <td>${lastStrikeDisplay}</td>
+            <td>${strikesDisplay}</td>
+            <td>${trap.last_synced ? formatDate(trap.last_synced) : 'Never'}</td>
             <td>
                 <button onclick="openTrapEvents('${trap.id}')">
                     <i class="fas fa-search"></i>
                 </button>
+                ${['superuser','project_admin','admin'].includes(currentRole) ? `
                 <button onclick="openEditTrap('${trap.id}')">
                     <i class="fas fa-edit"></i>
                 </button>
                 <button onclick="deleteTrap('${trap.id}')">
                     <i class="fas fa-trash"></i>
-                </button>
+                </button>` : ''}
             </td>
         `;
     });
@@ -827,13 +888,15 @@ async function onTrapSearch(query) {
         return;
     }
 
-    if (clearBtn) clearBtn.style.display = 'inline-flex';
+   if (clearBtn) clearBtn.style.display = 'inline-flex';
 
-    const res = await fetch(`/api/nodes?search=${encodeURIComponent(query)}`);
-    const data = await res.json();
-    const matches = data.nodes;
+    // Load the first page of paginated, sorted search results — loadTraps reads
+    // the search input value directly and includes it in the request
+    currentTrapPage = 1;
+    await loadTraps(1);
+    document.getElementById('trapCount').textContent = `${lastTrapTotal} (filtered)`;
 
-    // For map highlighting, match against ALL map traps not just paginated results
+    // For map highlighting/zoom, match against ALL map traps, not just the current table page
     const queryLower = query.toLowerCase();
     const allMapMatches = (window._allMapTraps || []).filter(t =>
         (t.name || '').toLowerCase().includes(queryLower) ||
@@ -841,16 +904,8 @@ async function onTrapSearch(query) {
     );
     const matchedIds = new Set(allMapMatches.map(t => t.node_id));
 
-    allTraps = matches;
-    renderTraps(matches);
-    document.getElementById('trapCount').textContent = `${matches.length} (filtered)`;
-
-    // Hide pagination — not meaningful during search
-    const pager = document.getElementById('trapsPager');
-    if (pager) pager.style.display = 'none';
-
-    // Fit map to show all matched traps that have coordinates
-    const withCoords = matches.filter(t => t.latitude && t.longitude);
+    // Fit map to show all matched traps that have coordinates (across the full network, not just this page)
+    const withCoords = allMapMatches.filter(t => t.latitude && t.longitude);
     if (withCoords.length && map) {
         if (withCoords.length === 1) {
             map.setView([withCoords[0].latitude, withCoords[0].longitude], 16);
@@ -859,8 +914,8 @@ async function onTrapSearch(query) {
             map.fitBounds(bounds.pad(0.2));
         }
     }
+
     // Highlight matched traps on map in blue, dim others
-    // Uses allMapMatches (all traps) not just the paginated table results
     highlightSearchMarkers(matchedIds);
 }
 
@@ -917,25 +972,48 @@ async function openTrapEvents(nodeId) {
     const res = await fetch(`/api/trap_events/${nodeId}`);
     const events = await res.json();
     console.log("RAW API RESPONSE:", events.map(e => e.event_type));
-
     console.log("Trap event history:", events);
-
     //showTrapEventModal(nodeId, events);
     showTrapEventModal(nodeId, structuredClone(events));
 }
-
-function showTrapEventModal(nodeId, events) {
-
+async function showTrapEventModal(nodeId, events) {
     const modal = document.getElementById('trapEventModal');
     const container = document.getElementById('trapEventContent');
-
     if (!modal || !container) {
         console.error("Trap modal elements missing from DOM");
         return;
     }
-
     // FORCE VISIBILITY
     modal.style.display = 'block';
+
+    // Latest chirp_status / serviced_by / wildlife_observations — events sorted DESC,
+    // so take the first occurrence of each that isn't the '-' placeholder
+    const latestChirp = events.find(e => e.chirp_status && e.chirp_status !== '-')?.chirp_status || '-';
+    const latestServicedBy = events.find(e => e.serviced_by && e.serviced_by !== '-')?.serviced_by || '-';
+    const latestWildlife = events.find(e => e.wildlife_observations && e.wildlife_observations !== '-')?.wildlife_observations || '-';
+
+    // Node-level details (trap type, source, last_synced) — fetch separately since events don't carry them
+    let trapType = '-';
+    let source = '-';
+    let lastSyncedDisplay = '-';
+    try {
+        const nodeRes = await fetch(`/api/node_details/${nodeId}`);
+        if (nodeRes.ok) {
+            const nodeData = await nodeRes.json();
+            trapType = nodeData.trap_type || '-';
+            source = nodeData.source || '-';
+            if (nodeData.last_synced) {
+                const d = new Date(nodeData.last_synced * 1000);
+                lastSyncedDisplay = d.toLocaleDateString('en-NZ', {
+                    day: '2-digit', month: 'short', year: 'numeric'
+                }) + ' ' + d.toLocaleTimeString('en-NZ', {
+                    hour: '2-digit', minute: '2-digit'
+                });
+            }
+        }
+    } catch (e) {
+        console.error('Failed to load node details:', e);
+    }
 
     // build content
     container.innerHTML = `
@@ -946,16 +1024,25 @@ function showTrapEventModal(nodeId, events) {
             margin-bottom:10px;
         ">
             <h2 style="margin:0;">Trap Events: ${nodeId}</h2>
-
             <div style="display:flex; gap:8px;">
                 <button class="btn btn-secondary" onclick="expandAllEvents()">
                     Expand All
                 </button>
-
                 <button class="btn btn-secondary" onclick="collapseAllEvents()">
                     Collapse All
                 </button>
             </div>
+        </div>
+        <div style="display:flex; gap:18px; flex-wrap:wrap; margin-bottom:12px; font-size:13px; color:#444;">
+            <span><strong>Trap Type:</strong> ${trapType}</span>
+            <span><strong>Source:</strong> ${source}</span>
+            <span><strong>Last Synced:</strong> ${lastSyncedDisplay}</span>
+            <span><strong>Latest Chirp Status:</strong> ${latestChirp}</span>
+            <span><strong>Latest Serviced By:</strong> ${latestServicedBy}</span>
+            <span><strong>Latest Wildlife:</strong> ${latestWildlife}</span>
+        </div>
+        <div style="margin-bottom:16px;">
+            <canvas id="trapStrikesChart" height="100"></canvas>
         </div>
         <div style="max-height:60vh; overflow:auto;">
             ${events.map((e, i) => `
@@ -965,23 +1052,54 @@ function showTrapEventModal(nodeId, events) {
                         <span style="font-weight:600;">
                             ${formatDate(e.event_time)}
                         </span>
-
                         <span style="margin-left:10px;">
                             ${e.event_type || '-'}
                         </span>
-                        <span id="arrow-${i}" style="float:right;">▼</span>
+                      <span id="arrow-${i}" style="float:right;">▶</span>  
                     </div>
     
-                    <div class="event-body" id="event-body-${i}" style="display:block;padding-top:8px;color:#444;">
+                    <div class="event-body" id="event-body-${i}" style="display:none;padding-top:8px;color:#444;">
+                        ${e.event_type === 'strike' ? `
+                        Time: ${new Date(e.event_time * 1000).toLocaleTimeString('en-NZ', {hour:'2-digit', minute:'2-digit'})} |
+                        Temperature: ${e.temperature !== null && e.temperature !== undefined ? e.temperature + '\u00b0C' : '-'}
+                        ` : `
                         Chirp: ${e.chirp_status ?? '-'} |
                         Gas: ${e.gas_status ?? '-'} |
                         Lure: ${e.lure_status ?? '-'}
+                        `}
                     </div>
-
                 </div>
             `).join('')}
         </div>
-    `; 
+    `;
+
+    // Render strikes-by-month chart
+    try {
+        const res = await fetch(`/api/trap_strikes_monthly/${nodeId}`);
+        const monthly = await res.json();
+        const ctx = document.getElementById('trapStrikesChart')?.getContext('2d');
+        if (ctx) {
+            if (window.trapStrikesChart && typeof window.trapStrikesChart.destroy === 'function') {
+                window.trapStrikesChart.destroy();
+            }
+            window.trapStrikesChart = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: monthly.labels,
+                    datasets: [{
+                        label: 'Strikes',
+                        data: monthly.data
+                    }]
+                },
+                options: {
+                    plugins: { legend: { display: false } },
+                    scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } }
+                }
+            });
+        }
+    } catch (e) {
+        console.error('Failed to load trap strike chart:', e);
+    }
 }
 
 function closeTrapModal() {
@@ -1168,8 +1286,8 @@ function updateDeleteButton() {
     const checked = document.querySelectorAll('.trap-checkbox:checked').length;
     const btn = document.getElementById('bulkEditBtn');
     if (!btn) return;
-    btn.style.display = checked > 0 ? 'inline-block' : 'none';
-    // Close menu if no items selected
+    const isAdmin = ['superuser', 'project_admin', 'admin'].includes(currentRole);
+    btn.style.display = (checked > 0 && isAdmin) ? 'inline-block' : 'none';
     if (checked === 0) closeBulkEditMenu();
 }
 
@@ -1306,12 +1424,10 @@ function setupGPXUpload() {
     if (!input || !area) return;
     if (area.dataset.bound) return;
     area.dataset.bound = 'true';
-
     area.addEventListener('click', (e) => {
         if (e.target.tagName === 'BUTTON') return;
         input.click();
     });
-
     input.addEventListener('change', (e) => {
         if (e.target.files.length === 0) return;
         selectedGPXFile = e.target.files[0];
@@ -1320,7 +1436,6 @@ function setupGPXUpload() {
         const btn = document.getElementById('gpxAnalyseBtn');
         if (btn) btn.disabled = false;
     });
-
     area.addEventListener('dragover', (e) => {
         e.preventDefault();
         area.classList.add('dragging');
@@ -1336,6 +1451,102 @@ function setupGPXUpload() {
         const btn = document.getElementById('gpxAnalyseBtn');
         if (btn) btn.disabled = false;
     });
+}
+
+// -----------------------------
+// SEED COLLECTION IMPORT (two-phase: analyse -> choose place -> import)
+// -----------------------------
+let selectedSeedFile = null;
+
+function setupSeedUpload() {
+    const input = document.getElementById('seedCsvInput');
+    const area  = document.getElementById('seedUploadArea');
+    if (!input || !area) return;
+    if (area.dataset.bound) return;
+    area.dataset.bound = 'true';
+    function selectFile(file) {
+        selectedSeedFile = file;
+        document.getElementById('seedAnalyseStatus').textContent = `Selected: ${file.name}`;
+        const btn = document.getElementById('seedAnalyseBtn');
+        if (btn) btn.disabled = false;
+    }
+    area.addEventListener('click', () => input.click());
+    input.addEventListener('change', (e) => {
+        if (e.target.files.length === 0) return;
+        selectFile(e.target.files[0]);
+        e.target.value = '';
+    });
+    area.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        area.classList.add('dragging');
+    });
+    area.addEventListener('dragleave', () => area.classList.remove('dragging'));
+    area.addEventListener('drop', (e) => {
+        e.preventDefault();
+        area.classList.remove('dragging');
+        if (e.dataTransfer.files.length === 0) return;
+        selectFile(e.dataTransfer.files[0]);
+    });
+}
+
+async function submitSeedAnalyse() {
+    if (!selectedSeedFile) { alert('Please select a Seed Collection CSV first'); return; }
+    const btn = document.getElementById('seedAnalyseBtn');
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-search"></i> Analysing…'; }
+    const formData = new FormData();
+    formData.append('file', selectedSeedFile);
+    try {
+        const res = await fetch('/api/analyse_seed_csv', { method: 'POST', body: formData });
+        const data = await res.json();
+        if (data.error) { alert('Error: ' + data.error); return; }
+        const select = document.getElementById('seedPlaceSelect');
+        select.innerHTML = data.places.map(p =>
+            `<option value="${p.name}">${p.name} (${p.row_count} rows)</option>`
+        ).join('');
+        document.getElementById('seedStep1').style.display = 'none';
+        document.getElementById('seedStep2').style.display = 'block';
+    } catch (e) {
+        alert('Analysis failed: ' + e.message);
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-search"></i> Analyse File'; }
+    }
+}
+
+async function submitSeedImport() {
+    if (!selectedSeedFile) { alert('No file selected'); return; }
+    const place = document.getElementById('seedPlaceSelect').value;
+    if (!place) { alert('Please select a monitoring place'); return; }
+    const statusEl = document.getElementById('seedImportStatus');
+    statusEl.style.display = 'block';
+    statusEl.style.color = '#7f8c8d';
+    statusEl.textContent = 'Importing…';
+    const formData = new FormData();
+    formData.append('file', selectedSeedFile);
+    formData.append('monitoring_place', place);
+    try {
+        const res = await fetch('/api/import_seed_csv', { method: 'POST', body: formData });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+            statusEl.style.color = '#e74c3c';
+            statusEl.textContent = 'Error: ' + (data.error || 'Import failed');
+        } else {
+            statusEl.style.color = '#27ae60';
+            statusEl.textContent = data.message || 'Import complete.';
+            resetSeedImport();
+        }
+    } catch (e) {
+        statusEl.style.color = '#e74c3c';
+        statusEl.textContent = 'Network error: ' + e.message;
+    }
+}
+
+function resetSeedImport() {
+    selectedSeedFile = null;
+    document.getElementById('seedAnalyseStatus').textContent = '';
+    const btn = document.getElementById('seedAnalyseBtn');
+    if (btn) btn.disabled = true;
+    document.getElementById('seedStep1').style.display = 'block';
+    document.getElementById('seedStep2').style.display = 'none';
 }
 
 const TRAP_TYPES = ['Good Nature A24', 'DOC 150', 'Trapinator', 'Other'];
@@ -1531,22 +1742,22 @@ async function submitGPXConfirmed() {
     const to_update = report.updated
         .filter((item, i) => document.getElementById(`upd_${i}`)?.checked)
         .map(item => ({
-            node_id: item.node_id,
-            new_lat: item.new_lat,
-            new_lon: item.new_lon
+            node_id:     item.node_id,
+            new_lat:     item.new_lat,
+            new_lon:     item.new_lon,
+            description: item.description || null
         }));
-
     // Collect approved new traps
     const to_add = report.new_traps
         .filter((item, i) => document.getElementById(`new_${i}`)?.checked)
         .map((item, i) => ({
-            gpx_name:  item.gpx_name,
-            lat:       item.lat,
-            lon:       item.lon,
-            trap_type: document.getElementById(`newtype_${i}`)?.value || 'Good Nature A24',
-            group_name: document.getElementById(`newgroup_${i}`)?.value || 'Ungrouped'
+            gpx_name:    item.gpx_name,
+            lat:         item.lat,
+            lon:         item.lon,
+            trap_type:   document.getElementById(`newtype_${i}`)?.value || 'Good Nature A24',
+            group_name:  document.getElementById(`newgroup_${i}`)?.value || 'Ungrouped',
+            description: item.description || null
         }));
-
     // Collect co-located decisions
     const collocated_add = [];
     const collocated_update = [];
@@ -1554,17 +1765,19 @@ async function submitGPXConfirmed() {
         const action = document.getElementById(`col_action_${i}`)?.value;
         if (action === 'add') {
             collocated_add.push({
-                gpx_name:   item.gpx_name,
-                lat:        item.lat,
-                lon:        item.lon,
-                trap_type:  document.getElementById(`coltype_${i}`)?.value || 'Good Nature A24',
-                group_name: document.getElementById(`colgroup_${i}`)?.value || 'Ungrouped'
+                gpx_name:    item.gpx_name,
+                lat:         item.lat,
+                lon:         item.lon,
+                trap_type:   document.getElementById(`coltype_${i}`)?.value || 'Good Nature A24',
+                group_name:  document.getElementById(`colgroup_${i}`)?.value || 'Ungrouped',
+                description: item.description || null
             });
         } else if (action === 'update_loc') {
             to_update.push({
-                node_id: item.node_id,
-                new_lat: item.lat,
-                new_lon: item.lon
+                node_id:     item.node_id,
+                new_lat:     item.lat,
+                new_lon:     item.lon,
+                description: item.description || null
             });
         }
     });
@@ -1758,71 +1971,126 @@ async function loadCurrentUser() {
     try {
         const res = await fetch('/api/me');
         const data = await res.json();
-
         currentUser = data.username;
         currentRole = data.role || 'user';
-        
         const topUserLabel = document.getElementById('topMenuUserLabel');
         if (topUserLabel) topUserLabel.textContent = currentUser || '-';
-
-        const userEl = document.getElementById('myUsername');
-        const roleEl = document.getElementById('myRole');
-
-        if (userEl) userEl.textContent = currentUser || '-';
-        if (roleEl) roleEl.textContent = currentRole || '-';
-
+        // Populate account modal
+        const accountUsername = document.getElementById('accountUsername');
+        const accountRole = document.getElementById('accountRole');
+        if (accountUsername) accountUsername.textContent = currentUser || '-';
+        if (accountRole) accountRole.textContent = currentRole || '-';
+        // Hide Admin tab for regular users
+        const adminTab = document.getElementById('adminTabMenuItem');
+        const isAdmin = ['superuser', 'project_admin', 'admin'].includes(currentRole);
+        if (adminTab) {
+            adminTab.style.display = isAdmin ? '' : 'none';
+        }
+        // Hide entire checkbox column for regular users
+        const trapsTable = document.getElementById('trapsTable');
+        if (trapsTable) {
+            trapsTable.classList.toggle('hide-checkboxes', !isAdmin);
+            // Adjust colspan on loading row to match visible columns
+            const loadingCell = trapsTable.querySelector('tbody td[colspan]');
+            if (loadingCell) loadingCell.setAttribute('colspan', isAdmin ? '8' : '7');
+        }
 
     } catch (e) {
         console.error("Failed to load Current User from /api/me", e);
         currentUser = null;
         currentRole = 'user';
     }
-// document.getElementById('topMenuUserRole')?.textContent = currentRole;
 }
 
 async function loadUsers() {
     try {
         await loadCurrentUser();
-
-        if (currentRole !== 'admin') {
-            const usersSection = document.getElementById('usersSection');
+        const usersSection = document.getElementById('usersSection');
+        if (!['superuser', 'project_admin', 'admin'].includes(currentRole)) {
             if (usersSection) usersSection.style.display = 'none';
             return;
         }
-
         const res = await fetch('/api/users');
         const users = await res.json();
 
+        // --- Pending approvals table ---
+        const pendingUsers = users.filter(u => u.status === 'unverified');
+        const pendingSection = document.getElementById('pendingUsersSection');
+        const pendingBody = document.getElementById('pendingUsersBody');
+        if (pendingSection && pendingBody) {
+            pendingSection.style.display = pendingUsers.length > 0 ? 'block' : 'none';
+            pendingBody.innerHTML = '';
+            pendingUsers.forEach(u => {
+                const tr = document.createElement('tr');
+                tr.id = `pending-row-${u.id}`;
+                tr.innerHTML = `
+                    <td style="padding:8px;">${u.username}</td>
+                    <td style="padding:8px;">${u.email || '-'}</td>
+                    <td style="padding:8px;">${u.created_at ? new Date(u.created_at * 1000).toLocaleDateString('en-NZ', {day:'2-digit', month:'short', year:'numeric'}) : '-'}</td>
+                    <td style="padding:8px; display:flex; gap:6px;">
+                        <button class="btn btn-success" style="font-size:12px; padding:4px 10px;"
+                            onclick="setUserStatus(${u.id}, 'active')">Approve</button>
+                        <button class="btn btn-secondary" style="font-size:12px; padding:4px 10px; background:#e74c3c; color:white;"
+                            onclick="setUserStatus(${u.id}, 'rejected')">Reject</button>
+                    </td>
+                `;
+                pendingBody.appendChild(tr);
+            });
+        }
+
+        // --- All users table ---
         const tbody = document.querySelector('#usersTable tbody');
         if (!tbody) return;
-
         tbody.innerHTML = '';
-
+        const statusColour = {
+            active: '#27ae60', pending: '#f39c12', unverified: '#e67e22',
+            rejected: '#e74c3c', disabled: '#95a5a6', suspended: '#8e44ad'
+        };
         users.forEach(u => {
             const tr = document.createElement('tr');
-
+            const colour = statusColour[u.status] || '#95a5a6';
             tr.innerHTML = `
                 <td>${u.username}</td>
+                <td style="font-size:13px;">${u.email || '-'}</td>
                 <td>
-                   <select onchange="changeUserRole('${u.username}', this.value)">
-                       <option value="user" ${u.role === 'user' ? 'selected' : ''}>user</option>
-                       <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>admin</option>
-                   </select>
-               </td>
-               <td>${u.created_at ? new Date(u.created_at * 1000).toLocaleString() : '-'}</td>
-                <td>
-                    <button class="btn btn-secondary" onclick="editUser('${u.username}')">Edit</button>
-                    ${currentRole === 'admin' ? `
-                        <button class="btn btn-danger" onclick="deleteUser('${u.username}')">Delete</button>
-                    ` : ''}
-</td>
+                    <select onchange="changeUserRole('${u.username}', this.value)">
+                        <option value="user" ${u.role === 'user' ? 'selected' : ''}>user</option>
+                        <option value="project_admin" ${u.role === 'project_admin' ? 'selected' : ''}>project_admin</option>
+                        <option value="superuser" ${u.role === 'superuser' ? 'selected' : ''}>superuser</option>
+                    </select>
+                </td>
+                <td><span style="color:${colour}; font-weight:600;">● ${u.status || 'active'}</span></td>
+                <td>${u.created_at ? new Date(u.created_at * 1000).toLocaleDateString('en-NZ', {day:'2-digit', month:'short', year:'numeric'}) : '-'}</td>
+                <td style="display:flex; gap:4px; flex-wrap:wrap;">
+                    ${u.status === 'active' ? `<button class="btn btn-secondary" style="font-size:12px; padding:4px 8px;" onclick="setUserStatus(${u.id}, 'disabled')">Disable</button>` : ''}
+                    ${u.status === 'disabled' ? `<button class="btn btn-success" style="font-size:12px; padding:4px 8px;" onclick="setUserStatus(${u.id}, 'active')">Enable</button>` : ''}
+                    ${u.status === 'suspended' ? `<button class="btn btn-success" style="font-size:12px; padding:4px 8px;" onclick="setUserStatus(${u.id}, 'active')">Unsuspend</button>` : ''}
+                    ${u.status === 'rejected' ? `<button class="btn btn-success" style="font-size:12px; padding:4px 8px;" onclick="setUserStatus(${u.id}, 'active')">Approve</button>` : ''}
+                    <button class="btn btn-secondary" style="font-size:12px; padding:4px 8px;" onclick="editUser('${u.username}')">Edit</button>
+                    <button class="btn btn-secondary" style="font-size:12px; padding:4px 8px; background:#e74c3c; color:white;" onclick="deleteUser(${u.id})">Delete</button>
+                </td>
             `;
-
             tbody.appendChild(tr);
         });
-
     } catch (e) {
         console.error('Failed to load users', e);
+    }
+}
+
+async function setUserStatus(userId, status) {
+    const labels = { active: 'approve', disabled: 'disable', rejected: 'reject', suspended: 'suspend' };
+    if (!confirm(`Are you sure you want to ${labels[status] || status} this user?`)) return;
+    try {
+        const res = await fetch(`/api/users/${userId}/status`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status })
+        });
+        const data = await res.json();
+        if (data.error) { alert('Error: ' + data.error); return; }
+        loadUsers();
+    } catch (e) {
+        alert('Failed to update user status: ' + e.message);
     }
 }
 
@@ -1853,53 +2121,115 @@ async function createUser() {
 
 // edit user - admin only
 
-async function editUser(username) {
-    const newPassword = prompt(`Enter new password for ${username}:`);
-    if (!newPassword) return;
-
-    const res = await fetch(`/api/users/${username}/password`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: newPassword })
+function editUser(username) {
+    // Find user data from the already-loaded table
+    const rows = document.querySelectorAll('#usersTable tbody tr');
+    let email = '';
+    rows.forEach(row => {
+        if (row.cells[0]?.textContent?.trim() === username) {
+            // email isn't shown in the table — just pre-fill username
+        }
     });
+    document.getElementById('editUserUsername').value = username;
+    document.getElementById('editUserEmail').value = '';
+    document.getElementById('editUserPassword').value = '';
+    document.getElementById('editUserStatus').textContent = '';
+    document.getElementById('editUserModal').dataset.originalUsername = username;
 
-    const data = await res.json();
+    // Fetch current email from API
+    fetch('/api/users')
+        .then(r => r.json())
+        .then(users => {
+            const user = users.find(u => u.username === username);
+            if (user) document.getElementById('editUserEmail').value = user.email || '';
+        });
 
-    if (!res.ok) {
-        alert(data.error || 'Failed to update password');
-        return;
+    showModal('editUserModal');
+}
+
+async function saveEditUser() {
+    const originalUsername = document.getElementById('editUserModal').dataset.originalUsername;
+    const username = document.getElementById('editUserUsername').value.trim();
+    const email = document.getElementById('editUserEmail').value.trim();
+    const password = document.getElementById('editUserPassword').value;
+    const statusEl = document.getElementById('editUserStatus');
+
+    if (!username) { statusEl.textContent = 'Username is required.'; statusEl.style.color = '#e74c3c'; return; }
+    if (password && password.length < 8) { statusEl.textContent = 'Password must be at least 8 characters.'; statusEl.style.color = '#e74c3c'; return; }
+
+    try {
+        const res = await fetch(`/api/users/${originalUsername}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, email, password: password || undefined })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+            statusEl.textContent = data.error || 'Failed to save.';
+            statusEl.style.color = '#e74c3c';
+            return;
+        }
+        statusEl.textContent = 'Saved.';
+        statusEl.style.color = '#27ae60';
+        setTimeout(() => closeModal('editUserModal'), 800);
+        loadUsers();
+    } catch (e) {
+        statusEl.textContent = 'Network error: ' + e.message;
+        statusEl.style.color = '#e74c3c';
     }
-
-    alert('Password updated');
 }
 
 async function changePassword() {
     const current_password = document.getElementById('currentPassword').value;
     const new_password = document.getElementById('newPassword').value;
-
     if (!current_password || !new_password) {
         alert("Both fields required");
         return;
     }
-
     const res = await fetch('/api/change_password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ current_password, new_password })
     });
-
     const data = await res.json();
-
     if (!res.ok) {
         alert(data.error || 'Failed to update password');
         return;
     }
-
     alert("Password updated successfully");
-
-    // Clear inputs
     document.getElementById('currentPassword').value = '';
     document.getElementById('newPassword').value = '';
+}
+
+async function changePasswordFromModal() {
+    const current_password = document.getElementById('accountCurrentPassword').value;
+    const new_password = document.getElementById('accountNewPassword').value;
+    const statusEl = document.getElementById('accountPasswordStatus');
+    if (!current_password || !new_password) {
+        statusEl.textContent = 'Both fields are required.';
+        statusEl.style.color = '#e74c3c';
+        return;
+    }
+    if (new_password.length < 8) {
+        statusEl.textContent = 'New password must be at least 8 characters.';
+        statusEl.style.color = '#e74c3c';
+        return;
+    }
+    const res = await fetch('/api/change_password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password, new_password })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+        statusEl.textContent = data.error || 'Failed to update password.';
+        statusEl.style.color = '#e74c3c';
+        return;
+    }
+    statusEl.textContent = 'Password updated successfully.';
+    statusEl.style.color = '#27ae60';
+    document.getElementById('accountCurrentPassword').value = '';
+    document.getElementById('accountNewPassword').value = '';
 }
 
 async function changeUserRole(username, role) {
@@ -1921,19 +2251,17 @@ async function changeUserRole(username, role) {
     loadUsers();
 }
 
-async function deleteUser(username) {
-    if (!confirm(`Delete user ${username}?`)) return;
-    if (username === currentUser) {
-        alert("You cannot delete your own account");
-        return;
-    }
+async function deleteUser(userId) {
+    if (!confirm(`Are you sure you want to delete this user? This cannot be undone.`)) return;
     try {
-        await fetch('/api/delete_user', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username })
+        const res = await fetch(`/api/users/${userId}`, {
+            method: 'DELETE'
         });
-
+        const data = await res.json();
+        if (!res.ok || data.error) {
+            alert(data.error || 'Failed to delete user');
+            return;
+        }
         loadUsers();
     } catch (e) {
         console.error('Failed to delete user', e);
@@ -2111,6 +2439,146 @@ function updateEventTypeFilter() {
     loadAnalytics();
 }
 
+function renderGasStatusChart(gas, asPercent) {
+    const ctxGas = document.getElementById('gasStatusChart')?.getContext('2d');
+    if (!ctxGas) return;
+    if (window.gasStatusChart && typeof window.gasStatusChart.destroy === 'function') {
+        window.gasStatusChart.destroy();
+    }
+    const categories = [
+        { key: 'full',  label: 'Full',  color: '#27ae60' },
+        { key: 'half',  label: 'Half',  color: '#f39c12' },
+        { key: 'low',   label: 'Low',   color: '#e67e22' },
+        { key: 'empty', label: 'Empty', color: '#e74c3c' },
+        { key: 'issue', label: 'Issue', color: '#95a5a6' }
+    ];
+    let datasets;
+    if (asPercent) {
+        // Calculate totals per month, convert each category to a percentage
+        const totals = gas.labels.map((_, i) =>
+            categories.reduce((sum, c) => sum + (gas[c.key][i] || 0), 0)
+        );
+        datasets = categories.map(c => ({
+            label: c.label,
+            data: gas[c.key].map((v, i) => totals[i] > 0 ? Math.round((v / totals[i]) * 100) : 0),
+            stack: 'gas',
+            backgroundColor: c.color
+        }));
+    } else {
+        datasets = categories.map(c => ({
+            label: c.label,
+            data: gas[c.key],
+            stack: 'gas',
+            backgroundColor: c.color
+        }));
+    }
+    window.gasStatusChart = new Chart(ctxGas, {
+        type: 'bar',
+        data: { labels: gas.labels, datasets },
+        options: {
+            scales: {
+                x: { stacked: true },
+                y: {
+                    stacked: true,
+                    beginAtZero: true,
+                    max: asPercent ? 100 : undefined,
+                    title: { display: true, text: asPercent ? 'Percentage (%)' : 'Trap visits' },
+                    ticks: asPercent ? { callback: v => v + '%' } : {}
+                }
+            },
+            plugins: {
+                tooltip: {
+                    callbacks: {
+                        label: ctx => asPercent
+                            ? `${ctx.dataset.label}: ${ctx.parsed.y}%`
+                            : `${ctx.dataset.label}: ${ctx.parsed.y}`
+                    }
+                }
+            }
+        }
+    });
+}
+
+function toggleGasStatusMode() {
+    window._gasStatusPercent = !window._gasStatusPercent;
+    const btn = document.getElementById('gasStatusToggleBtn');
+    if (btn) btn.textContent = window._gasStatusPercent ? 'Show as Count' : 'Show as Percentage';
+    if (window._lastGasData) renderGasStatusChart(window._lastGasData, window._gasStatusPercent);
+}
+
+function renderLureStatusChart(lure, asPercent) {
+    const ctxLure = document.getElementById('lureStatusChart')?.getContext('2d');
+    if (!ctxLure) return;
+    if (window.lureStatusChart && typeof window.lureStatusChart.destroy === 'function') {
+        window.lureStatusChart.destroy();
+    }
+    const categories = [
+        { key: 'full',    label: 'Full',     color: '#27ae60' },
+        { key: 'half',    label: 'Half',     color: '#f39c12' },
+        { key: 'low',     label: 'Low',      color: '#e67e22' },
+        { key: 'empty',   label: 'Empty',    color: '#e74c3c' },
+        { key: 'ten_c',   label: '10c On',   color: '#9b59b6' },
+        { key: 'blocked', label: 'Blocked',  color: '#95a5a6' }
+    ];
+    let datasets;
+    if (asPercent) {
+        const totals = lure.labels.map((_, i) =>
+            categories.reduce((sum, c) => sum + (lure[c.key][i] || 0), 0)
+        );
+        datasets = categories.map(c => ({
+            label: c.label,
+            data: lure[c.key].map((v, i) => totals[i] > 0 ? Math.round((v / totals[i]) * 100) : 0),
+            stack: 'lure',
+            backgroundColor: c.color
+        }));
+    } else {
+        datasets = categories.map(c => ({
+            label: c.label,
+            data: lure[c.key],
+            stack: 'lure',
+            backgroundColor: c.color
+        }));
+    }
+    window.lureStatusChart = new Chart(ctxLure, {
+        type: 'bar',
+        data: { labels: lure.labels, datasets },
+        options: {
+            scales: {
+                x: { stacked: true },
+                y: {
+                    stacked: true,
+                    beginAtZero: true,
+                    max: asPercent ? 100 : undefined,
+                    title: { display: true, text: asPercent ? 'Percentage (%)' : 'Trap visits' },
+                    ticks: asPercent ? { callback: v => v + '%' } : {}
+                }
+            },
+            plugins: {
+                tooltip: {
+                    callbacks: {
+                        label: ctx => asPercent
+                            ? `${ctx.dataset.label}: ${ctx.parsed.y}%`
+                            : `${ctx.dataset.label}: ${ctx.parsed.y}`
+                    }
+                }
+            }
+        }
+    });
+}
+
+function toggleLureStatusMode() {
+    window._lureStatusPercent = !window._lureStatusPercent;
+    const btn = document.getElementById('lureStatusToggleBtn');
+    if (btn) btn.textContent = window._lureStatusPercent ? 'Show as Count' : 'Show as Percentage';
+    if (window._lastLureData) renderLureStatusChart(window._lastLureData, window._lureStatusPercent);
+}
+
+function toggleSeedData() {
+    window._seedDataVisible = !(window._seedDataVisible ?? true);
+    const btn = document.getElementById('seedDataToggleBtn');
+    if (btn) btn.textContent = window._seedDataVisible ? 'Hide Seed Data' : 'Show Seed Data';
+    loadAnalytics();
+}
 async function loadAnalytics(overrides = {}) {
     console.log("LOAD ANALYTICS CALLED");
 
@@ -2128,64 +2596,175 @@ async function loadAnalytics(overrides = {}) {
         if (overlay) overlay.style.display = 'none';
     }
 // -----------------------------
-// EVENTS TIMELINE
+// EVENTS TIMELINE (+ Seed Collection overlay)
 // -----------------------------
 const bucket = 'month';
 const resTimeline = await fetch(`/api/analytics/events_timeline?bucket=${bucket}&range=${range}&event_types=${eventTypes}${tsParams}`);
 const timeline = await resTimeline.json();
 const resUnique = await fetch(`/api/analytics/unique_traps_timeline?range=${range}&event_types=${eventTypes}${tsParams}`);
 const unique = await resUnique.json();
-const ctxTimeline = document.getElementById('monthlyChart')?.getContext('2d');
+const resSeed = await fetch(`/api/analytics/seed_data_monthly?range=${range}${tsParams}`);
+const seed = await resSeed.json();
 
+// Merge event-timeline labels and seed-data labels into one chronological master list,
+// since seed collection dates may fall in months with no trap events.
+function monthLabelToSortKey(label) {
+    const [mon, yr] = label.split('-');
+    const monthIndex = new Date(`${mon} 1 2000`).getMonth();
+    return (2000 + parseInt(yr, 10)) * 12 + monthIndex;
+}
+const labelSet = new Map(); // sortKey -> label
+[...timeline.labels, ...seed.labels].forEach(l => labelSet.set(monthLabelToSortKey(l), l));
+const masterLabels = [...labelSet.entries()].sort((a, b) => a[0] - b[0]).map(e => e[1]);
+
+function reindex(labels, values) {
+    const map = new Map(labels.map((l, i) => [l, values[i]]));
+    return masterLabels.map(l => map.get(l) ?? 0);
+}
+const totalEventsData = reindex(timeline.labels, timeline.data);
+const uniqueTrapsData = reindex(unique.labels, unique.data);
+// Build dynamic seed series — one per species in the imported dataset
+const seedSeriesData = {};
+if (seed.species) {
+    seed.species.forEach(sp => {
+        seedSeriesData[sp] = reindex(seed.labels, seed.series[sp] || []);
+    });
+}
+
+// Seed data only exists if something has been imported
+const hasSeedData = seed.labels && seed.labels.length > 0;
+window._lastSeedDataAvailable = hasSeedData;
+
+// Toggle button — only shown when seed data has actually been imported
+const seedToggleBtn = document.getElementById('seedDataToggleBtn');
+if (seedToggleBtn) {
+    seedToggleBtn.style.display = hasSeedData ? 'inline-block' : 'none';
+}
+if (typeof window._seedDataVisible === 'undefined') window._seedDataVisible = true;
+const showSeed = hasSeedData && window._seedDataVisible;
+
+const datasets = [
+    {
+        type: 'line',
+        label: 'Total Events',
+        data: totalEventsData,
+        fill: false,
+        yAxisID: 'y',
+        borderColor: '#e74c3c',
+        backgroundColor: '#e74c3c'
+    },
+    {
+        type: 'line',
+        label: 'Unique Traps',
+        data: uniqueTrapsData,
+        fill: false,
+        tension: 0.3,
+        yAxisID: 'y',
+        borderColor: '#3498db',
+        backgroundColor: '#3498db'
+    }
+];
+if (showSeed && seed.species && seed.species.length > 0) {
+    // Colour palette for seed species — cycles if more species than colours
+    const seedColours = [
+        'rgba(155, 89, 182, 0.7)',
+        'rgba(52, 152, 219, 0.7)',
+        'rgba(39, 174, 96, 0.7)',
+        'rgba(230, 126, 34, 0.7)',
+        'rgba(231, 76, 60, 0.7)',
+        'rgba(26, 188, 156, 0.7)',
+        'rgba(241, 196, 15, 0.7)',
+        'rgba(149, 165, 166, 0.7)',
+        'rgba(52, 73, 94, 0.7)',
+        'rgba(211, 84, 0, 0.7)'
+    ];
+    const placeLabel = seed.monitoring_place ? ` (${seed.monitoring_place})` : '';
+    seed.species.forEach((sp, idx) => {
+        datasets.push({
+            type: 'bar',
+            label: `${sp}${idx === 0 ? placeLabel : ''}`,
+            data: seedSeriesData[sp],
+            stack: 'seed',
+            yAxisID: 'y1',
+            backgroundColor: seedColours[idx % seedColours.length]
+        });
+    });
+}
+
+const scalesConfig = {
+    y: {
+        type: 'linear',
+        position: 'left',
+        beginAtZero: true,
+        title: { display: true, text: 'Trap Events' }
+    }
+};
+if (showSeed) {
+    scalesConfig.y1 = {
+        type: 'linear',
+        position: 'right',
+        beginAtZero: true,
+        grid: { drawOnChartArea: false },
+        title: { display: true, text: 'Seed Count' }
+    };
+}
+
+const ctxTimeline = document.getElementById('monthlyChart')?.getContext('2d');
 if (ctxTimeline) {
     if (window.timelineChart && typeof window.timelineChart.destroy === 'function') {
         window.timelineChart.destroy();
     }
-
     window.timelineChart = new Chart(ctxTimeline, {
-        type: 'line',
+        type: 'bar',
         data: {
-            labels: timeline.labels,
-            datasets: [
-                {
-                    label: 'Total Events',
-                    data: timeline.data,
-                    fill: false
-                },
-                {
-                    label: 'Unique Traps',
-                    data: unique.data,
-                    fill: false,
-                    tension: 0.3
-                }
-            ]
+            labels: masterLabels,
+            datasets: datasets
+        },
+        options: {
+            scales: scalesConfig
         }
     });
 
     // ---- Drag-to-select range ----
-    initTimelineBrush(window.timelineChart, timeline.labels, overrides._fromLabel, overrides._toLabel);
+    initTimelineBrush(window.timelineChart, masterLabels, overrides._fromLabel, overrides._toLabel);
 }
 
 
     // -----------------------------
-    // SEASONAL 
+    // SEASONAL
     // -----------------------------
     const resSeason = await fetch(`/api/analytics/seasonal?range=${range}&event_types=${eventTypes}${tsParams}`);
     const seasonal = await resSeason.json();
-
     const ctxSeason = document.getElementById('seasonalChart')?.getContext('2d');
     if (ctxSeason) {
         if (window.seasonChart && typeof window.seasonChart.destroy === 'function') {
             window.seasonChart.destroy();
         }
+        // Colour palette — one per year, cycles if needed
+        const yearColours = [
+            'rgba(52,152,219,0.8)',  'rgba(39,174,96,0.8)',   'rgba(231,76,60,0.8)',
+            'rgba(155,89,182,0.8)', 'rgba(230,126,34,0.8)',  'rgba(26,188,156,0.8)',
+            'rgba(241,196,15,0.8)', 'rgba(149,165,166,0.8)', 'rgba(52,73,94,0.8)',
+            'rgba(211,84,0,0.8)'
+        ];
+        const datasets = (seasonal.series || []).map((s, idx) => ({
+            label: s.year,
+            data: s.data,
+            stack: 'season',
+            backgroundColor: yearColours[idx % yearColours.length]
+        }));
         window.seasonChart = new Chart(ctxSeason, {
             type: 'bar',
             data: {
                 labels: seasonal.labels,
-                datasets: [{
-                    label: 'Events',
-                    data: seasonal.data
-                }]
+                datasets: datasets
+            },
+            options: {
+                scales: {
+                    x: { stacked: true },
+                    y: { stacked: true, beginAtZero: true,
+                         title: { display: true, text: 'Events' } }
+                }
             }
         });
     }
@@ -2201,14 +2780,29 @@ if (ctxTimeline) {
         if (window.timeChart && typeof window.timeChart.destroy === 'function') {
             window.timeChart.destroy();
         }
+        const yearColours = [
+            'rgba(52,152,219,0.8)',  'rgba(39,174,96,0.8)',   'rgba(231,76,60,0.8)',
+            'rgba(155,89,182,0.8)', 'rgba(230,126,34,0.8)',  'rgba(26,188,156,0.8)',
+            'rgba(241,196,15,0.8)', 'rgba(149,165,166,0.8)', 'rgba(52,73,94,0.8)',
+            'rgba(211,84,0,0.8)'
+        ];
+        const hourDatasets = (hourly.series || []).map((s, idx) => ({
+            label: s.year,
+            data: s.data,
+            stack: 'hour',
+            backgroundColor: yearColours[idx % yearColours.length]
+        }));
         window.timeChart = new Chart(ctxTime, {
             type: 'bar',
             data: {
                 labels: hourly.labels,
-                datasets: [{
-                    label: 'Events by Hour',
-                    data: hourly.data
-                }]
+                datasets: hourDatasets
+            },
+            options: {
+                scales: {
+                    x: { stacked: true, title: { display: true, text: 'Hour of Day' } },
+                    y: { stacked: true, beginAtZero: true, title: { display: true, text: 'Events' } }
+                }
             }
         });
     }
@@ -2240,23 +2834,38 @@ if (ctxTimeline) {
 
 
     // -----------------------------
+    // GAS STATUS BY MONTH
+    // -----------------------------
+    const resGas = await fetch(`/api/analytics/gas_status_monthly?range=${range}${tsParams}`);
+    const gas = await resGas.json();
+    window._lastGasData = gas; // store for toggle rebuild
+    if (typeof window._gasStatusPercent === 'undefined') window._gasStatusPercent = false;
+    renderGasStatusChart(gas, window._gasStatusPercent);
+    // -----------------------------
+    // LURE STATUS BY MONTH
+    // -----------------------------
+    const resLure = await fetch(`/api/analytics/lure_status_monthly?range=${range}${tsParams}`);
+    const lure = await resLure.json();
+    window._lastLureData = lure; // store for toggle rebuild
+    if (typeof window._lureStatusPercent === 'undefined') window._lureStatusPercent = false;
+    renderLureStatusChart(lure, window._lureStatusPercent);
+    // -----------------------------
     // UPDATE CHART TITLES (AFTER RENDER)
     // -----------------------------
 
     function updateChartTitle(id, base) {
         const el = document.getElementById(id);
         if (!el) return;
-
         const sel = document.getElementById('timeframeSelect');
         const label = sel?.options?.[sel.selectedIndex]?.text || '';
-
         el.textContent = label ? `${base} (${label})` : base;
     }
-
-    updateChartTitle('monthlyChartTitle', 'Events by Month');
-    updateChartTitle('seasonalChartTitle', 'Events by Season');
-    updateChartTitle('timeChartTitle', 'Events by Time of Day');
-    updateChartTitle('mostActiveTrapsTitle', 'Most Active Traps');   
+    updateChartTitle('monthlyChartTitle', 'Strikes by Month');
+    updateChartTitle('seasonalChartTitle', 'Strikes by Season');
+    updateChartTitle('timeChartTitle', 'Strikes by Time of Day');
+    updateChartTitle('mostActiveTrapsTitle', 'Most Active Traps');
+    updateChartTitle('gasStatusChartTitle', 'Gas Status by Trip - from Field Notes');
+    updateChartTitle('lureStatusChartTitle', 'Lure Status by Trip - from Field Notes');
 }
 
 // -----------------------------
@@ -2535,6 +3144,7 @@ function setupCSVUpload() {
     });
 setupFieldEventsUpload();
 setupGNSummaryUpload(); 
+setupSeedUpload();
 }
 
 
@@ -2733,7 +3343,7 @@ function exportEventData() {
     // Trigger download by creating a temporary anchor
     const a = document.createElement('a');
     a.href = url;
-    a.download = '';  // filename comes from Content-Disposition header
+    a.download = `trap_events_export_${new Date().toISOString().slice(0,10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2835,19 +3445,19 @@ function formatDate(timestamp) {
 // INIT
 // -----------------------------
 document.addEventListener('DOMContentLoaded', async () => {
-
     // 1. AUTH FIRST (critical fix)
     await loadCurrentUser();
-
-    // 2. CORE DATA LOAD
+    // 2. CORE DATA LOAD — Traps is now the default landing page
     await loadDashboardEventTypes();
-    loadDashboard();
     loadGroups();
-
+    initMap();
+    loadTraps(currentTrapPage);
+    loadMapTraps();
+    initTrapTimeline();
+    setTimeout(() => map?.invalidateSize(), 150);
     // 3. OPTIONAL UI MODULES
     loadUsers();
     await loadSettings();
-
     console.log('✓ CLEAN dashboard loaded');
 });
 

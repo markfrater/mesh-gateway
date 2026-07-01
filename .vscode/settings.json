@@ -1,0 +1,11 @@
+{
+    "sqltools.connections": [
+        {
+            "previewLimit": 50,
+            "driver": "SQLite",
+            "name": "MeshPi4 Trap Network",
+            "group": "none",
+            "database": "${workspaceFolder:mesh-gateway}/trap_network.db"
+        }
+    ]
+}
