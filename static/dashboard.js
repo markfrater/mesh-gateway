@@ -5,6 +5,8 @@
 let map;
 let allTraps = [];
 let allGroups = [];
+let allTrapGroups = [];
+let allTrapTypes = [];
 let selectedGroups = new Set();
 let sortColumn = 'name';
 let sortAsc = true;
@@ -43,7 +45,7 @@ const debouncedTrapSearch = (() => {
 // MODALS 
 // -----------------------------
 
-function showModal(modalId) {
+async function showModal(modalId) {
     const el = document.getElementById(modalId);
     if (!el) return;
 
@@ -56,7 +58,7 @@ function showModal(modalId) {
     }
 
     if (modalId === 'addTrapModal' || modalId === 'assignGroupModal') {
-        loadGroupsForDropdown?.();
+        await loadGroupsForDropdown?.();
     }
 }
 
@@ -69,24 +71,50 @@ function closeModal(modalId) {
 }
 
 
-function loadGroupsForDropdown() {
+async function loadGroupsForDropdown() {
     const selects = [
         document.getElementById('newTrapGroup'),
         document.getElementById('assignToGroup')
     ];
+    const trapTypeSelect = document.getElementById('newTrapType');
+
+    try {
+        const [groupsRes, typesRes] = await Promise.all([
+            fetch('/api/trap_groups'),
+            fetch('/api/trap_types')
+        ]);
+
+        allTrapGroups = await groupsRes.json();
+        allTrapTypes = await typesRes.json();
+    } catch (e) {
+        console.error('Failed to load trap lookup options', e);
+        allTrapGroups = ['Ungrouped'];
+        allTrapTypes = ['Good Nature A24'];
+    }
 
     selects.forEach(select => {
         if (!select) return;
 
         select.innerHTML = '';
-
-        allGroups.forEach(group => {
+        const options = allTrapGroups.length ? allTrapGroups : ['Ungrouped'];
+        options.forEach(group => {
             const opt = document.createElement('option');
-            opt.value = group.name;
-            opt.textContent = group.name;
+            opt.value = group;
+            opt.textContent = group;
             select.appendChild(opt);
         });
     });
+
+    if (trapTypeSelect) {
+        trapTypeSelect.innerHTML = '';
+        const options = allTrapTypes.length ? allTrapTypes : ['Good Nature A24'];
+        options.forEach(type => {
+            const opt = document.createElement('option');
+            opt.value = type;
+            opt.textContent = type;
+            trapTypeSelect.appendChild(opt);
+        });
+    }
 }
 
 // -----------------------------
@@ -996,12 +1024,14 @@ async function showTrapEventModal(nodeId, events) {
     let trapType = '-';
     let source = '-';
     let lastSyncedDisplay = '-';
+    let trapDescription = '-';
     try {
         const nodeRes = await fetch(`/api/node_details/${nodeId}`);
         if (nodeRes.ok) {
             const nodeData = await nodeRes.json();
             trapType = nodeData.trap_type || '-';
             source = nodeData.source || '-';
+            trapDescription = nodeData.description || '-';
             if (nodeData.last_synced) {
                 const d = new Date(nodeData.last_synced * 1000);
                 lastSyncedDisplay = d.toLocaleDateString('en-NZ', {
@@ -1037,6 +1067,7 @@ async function showTrapEventModal(nodeId, events) {
             <span><strong>Trap Type:</strong> ${trapType}</span>
             <span><strong>Source:</strong> ${source}</span>
             <span><strong>Last Synced:</strong> ${lastSyncedDisplay}</span>
+            <span><strong>Description:</strong> ${trapDescription}</span>
             <span><strong>Latest Chirp Status:</strong> ${latestChirp}</span>
             <span><strong>Latest Serviced By:</strong> ${latestServicedBy}</span>
             <span><strong>Latest Wildlife:</strong> ${latestWildlife}</span>
@@ -1225,6 +1256,7 @@ function sortTable(column) {
 async function addTrap() {
     const name = document.getElementById('newTrapName').value;
     const group = document.getElementById('newTrapGroup').value;
+    const trapType = document.getElementById('newTrapType').value;
     const lat = parseFloat(document.getElementById('newTrapLat').value);
     const lon = parseFloat(document.getElementById('newTrapLon').value);
 
@@ -1242,7 +1274,8 @@ async function addTrap() {
             name,
             latitude: lat,
             longitude: lon,
-            group_name: group
+            group_name: group,
+            trap_type: trapType
         })
     });
 

@@ -1,11 +1,32 @@
-*.db
-*.db-backup
-*.log
-gateway.log
-__pycache__/
-*.pyc
-.env
-uploads/
-*.backup
 templates/dashboard.2026*.html
 start_enhanced_gateway.sh
+
+# Environment and secrets
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Logs
+*.log
+
+# Don't Upload latest SQLite databases - encrypted passwords in here?
+*.db
+*.sqlite
+*.sqlite3
+
+# SQLite database backups
+trap_network.db.bak-*
+trap_network.db.backup*
+
+# Uploads and cached tiles
+uploads/
+tile_cache/
+
+# Temporary backups
+*.bak*
+*.backup*

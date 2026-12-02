@@ -304,6 +304,45 @@ def init_database():
         )
     ''')
 
+    # Trap lookup tables
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS trap_types (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id),
+            UNIQUE(project_id, name)
+        )
+    ''')
+
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS trap_groups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id),
+            UNIQUE(project_id, name)
+        )
+    ''')
+
+    # Seed trap types and groups from existing node data
+    try:
+        c.execute("ALTER TABLE nodes ADD COLUMN trap_type TEXT")
+    except sqlite3.OperationalError:
+        pass
+
+    c.execute("SELECT DISTINCT trap_type FROM nodes WHERE COALESCE(TRIM(trap_type), '') <> ''")
+    existing_types = [row[0] for row in c.fetchall() if row[0]]
+    for trap_type in existing_types:
+        c.execute('INSERT OR IGNORE INTO trap_types (name, project_id) VALUES (?, 1)', (trap_type,))
+    if not existing_types:
+        c.execute('INSERT OR IGNORE INTO trap_types (name, project_id) VALUES (?, 1)', ('Good Nature A24',))
+
+    c.execute("SELECT DISTINCT group_name FROM nodes WHERE COALESCE(TRIM(group_name), '') <> ''")
+    existing_groups = [row[0] for row in c.fetchall() if row[0]]
+    for group_name in existing_groups:
+        c.execute('INSERT OR IGNORE INTO trap_groups (name, project_id) VALUES (?, 1)', (group_name,))
+    if not existing_groups:
+        c.execute('INSERT OR IGNORE INTO trap_groups (name, project_id) VALUES (?, 1)', ('Ungrouped',))
+
     # Seed default subscription for project 1 with Home User plan
     c.execute('''
         SELECT id FROM subscriptions WHERE project_id = 1
@@ -417,6 +456,22 @@ init_database()
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 # ============== BILLING HELPERS ==============
+
+def ensure_lookup_record(conn, table_name, value, project_id=1):
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+
+    c = conn.cursor()
+    c.execute(f'SELECT id FROM {table_name} WHERE project_id = ? AND name = ?', (project_id, value))
+    if c.fetchone():
+        return value
+
+    c.execute(f'INSERT INTO {table_name} (name, project_id) VALUES (?, ?)', (value, project_id))
+    return value
+
 
 def get_project_plan(project_id):
     """Get the current billing plan for a project"""
@@ -2095,8 +2150,7 @@ def upload_field_events_csv():
                 'unmatched_count': unmatched_count,
             }), 200
 
-
-now = int(datetime.now().timestamp())
+        now = int(datetime.now().timestamp())
         updated = 0
 
         # Insert or update valid rows — unmatched traps are always skipped
@@ -2231,7 +2285,7 @@ def upload_gn_summary_csv():
             except (ValueError, TypeError):
                 return None
 
-        db = sqlite3.connect('/home/mark/trap_network.db')
+        db = sqlite3.connect('trap_network.db')
         db.row_factory = sqlite3.Row
         cursor = db.cursor()
 
@@ -2304,9 +2358,10 @@ def upload_gn_summary_csv():
 
                 group_name   = get_col(row, 'group name')
                 ensure_group(group_name)
-                # 'Total Kills' is the GN device's own self-reported lifetime
-                # activation count — this becomes nodes.total_strikes directly.
-                total_kills  = safe_int(get_col(row, 'total kills'))
+                # 'Total Kills' in the GN summary export only covers the last
+                # 12 months. It is used as a floor for nodes.total_strikes and
+                # never as the total. Full history comes from trap_events.
+                total_strikes = safe_int(get_col(row, 'total kills'))
                 last_synced  = parse_gn_date(get_col(row, 'last synced'))
                 op_rate      = safe_real(get_col(row, 'operating rate last 12 months'))
                 rem_strikes  = safe_int(get_col(row, 'remaining strikes'))
@@ -2326,7 +2381,7 @@ def upload_gn_summary_csv():
                     cursor.execute("""
                         UPDATE nodes SET
                             group_name          = ?,
-                            total_strikes       = ?,
+                            total_strikes       = MAX(COALESCE(total_strikes, 0), COALESCE(?, 0)),
                             last_synced         = ?,
                             operating_rate      = ?,
                             remaining_strikes   = ?,
@@ -2364,11 +2419,11 @@ def upload_gn_summary_csv():
                     ))
                     inserted += 1
 
-        # total_strikes was set directly above from the GN device's own reported
-        # lifetime count (the CSV's "Total Kills" column). It is intentionally
-        # NOT recalculated from trap_events here, since this import never touches
-        # trap_events — recalculating would discard the device's authoritative
-        # figure and replace it with 0 for any trap with no local event history.
+        # total_strikes only ever rises here, via MAX(stored, 12 month figure
+        # from the CSV). It is intentionally NOT recalculated from trap_events,
+        # since this import never touches trap_events and a recalculation would
+        # give 0 for any trap with no local event history. The GN Kill Data
+        # import is what recalculates totals from trap_events.
         db.commit()
         db.close()
         os.remove(filepath)
@@ -2406,7 +2461,7 @@ def export_field_events_csv():
         date_from_str = request.args.get('date_from', '').strip()
         date_to_str = request.args.get('date_to', '').strip()
 
-        db = sqlite3.connect('/home/mark/trap_network.db')
+        db = sqlite3.connect('trap_network.db')
         db.row_factory = sqlite3.Row
         cursor = db.cursor()
 
@@ -2551,10 +2606,29 @@ def update_node(node_id):
         fields = []
         values = []
 
-        for key in ['name', 'latitude', 'longitude', 'group_name']:
-            if data.get(key) is not None:
-                fields.append(f"{key} = ?")
-                values.append(data.get(key))
+        if 'name' in data and data.get('name') is not None:
+            fields.append('name = ?')
+            values.append(data.get('name'))
+
+        if 'latitude' in data and data.get('latitude') is not None:
+            fields.append('latitude = ?')
+            values.append(data.get('latitude'))
+
+        if 'longitude' in data and data.get('longitude') is not None:
+            fields.append('longitude = ?')
+            values.append(data.get('longitude'))
+
+        if 'group_name' in data and data.get('group_name') is not None:
+            group_name = sanitize_group_name(data.get('group_name')) or 'Ungrouped'
+            ensure_lookup_record(conn, 'trap_groups', group_name)
+            fields.append('group_name = ?')
+            values.append(group_name)
+
+        if 'trap_type' in data and data.get('trap_type') is not None:
+            trap_type = (data.get('trap_type') or '').strip() or 'Good Nature A24'
+            ensure_lookup_record(conn, 'trap_types', trap_type)
+            fields.append('trap_type = ?')
+            values.append(trap_type)
 
         if fields:
             values.append(node_id)
@@ -2564,21 +2638,50 @@ def update_node(node_id):
             ''', values)
     else:
         # Create new node
+        group_name = sanitize_group_name(data.get('group_name', 'Ungrouped')) or 'Ungrouped'
+        trap_type = (data.get('trap_type') or '').strip() or 'Good Nature A24'
+
+        ensure_lookup_record(conn, 'trap_groups', group_name)
+        ensure_lookup_record(conn, 'trap_types', trap_type)
+
         c.execute('''
-            INSERT INTO nodes (node_id, name, latitude, longitude, group_name, source)
-            VALUES (?, ?, ?, ?, ?, 'manual')
+            INSERT INTO nodes (node_id, name, latitude, longitude, group_name, trap_type, source)
+            VALUES (?, ?, ?, ?, ?, ?, 'manual')
         ''', (
             node_id,
             data.get('name'),
             data.get('latitude'),
             data.get('longitude'),
-            data.get('group_name', 'Ungrouped')
+            group_name,
+            trap_type
         ))
 
     conn.commit()
     conn.close()
 
     return jsonify({'success': True})
+
+@app.route('/api/trap_groups', methods=['GET'])
+@login_required
+def get_trap_groups():
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    c.execute('SELECT name FROM trap_groups ORDER BY name')
+    groups = [row[0] for row in c.fetchall()]
+    conn.close()
+    return jsonify(groups)
+
+
+@app.route('/api/trap_types', methods=['GET'])
+@login_required
+def get_trap_types():
+    conn = sqlite3.connect('trap_network.db')
+    c = conn.cursor()
+    c.execute('SELECT name FROM trap_types ORDER BY name')
+    trap_types = [row[0] for row in c.fetchall()]
+    conn.close()
+    return jsonify(trap_types)
+
 
 @app.route('/api/groups', methods=['GET'])
 @login_required
